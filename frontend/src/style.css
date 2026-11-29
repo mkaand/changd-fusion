@@ -693,3 +693,23 @@ details {
   .selected-area-actions .ant-btn:last-child { grid-column:1 / -1; }
   .selected-area-handle { width:28px; height:28px; margin:-14px; }
 }
+
+/* Concept A: theme-aware CF radar lockup. Keep the existing mobile layout. */
+.brand img { flex-shrink: 0; }
+.brand-name { white-space: nowrap; letter-spacing: -.025em; }
+:root[data-theme="light"] .header {
+  background: #fbfdff; border-bottom: 1px solid #dce5f2;
+}
+:root[data-theme="light"] .header .brand,
+:root[data-theme="light"] .header .brand span,
+:root[data-theme="light"] .header .desktop-account-actions { color: #0b1b3c; }
+:root[data-theme="light"] .header .brand-name > span { color: #146cf4; }
+:root[data-theme="light"] .header .ant-btn:not(.allmy-theme-switch):not(.allmy-theme-auto) { color: #102b4b; }
+:root[data-theme="light"] .header .desktop-account-actions .ant-btn {
+  color: #102b4b; border-color: #c9d8e9; background: #f1f6fc;
+}
+:root[data-theme="light"] .header .desktop-account-actions .ant-btn:hover,
+:root[data-theme="light"] .header .desktop-account-actions .ant-btn:focus-visible {
+  background: #e5f0fd; border-color: #9db8dd;
+}
+:root[data-theme="dark"] .header .brand-name > span { color: #30baff; }
