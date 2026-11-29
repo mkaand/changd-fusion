@@ -66,7 +66,8 @@ const Timeline = lazy(() =>
 const Analytics = lazy(() =>
   import("./Analytics").then((m) => ({ default: m.Analytics })),
 );
-import logo from "./assets/logo.svg";
+import logoLight from "./assets/logo-light.svg";
+import logoDark from "./assets/logo-dark.svg";
 const { Header, Sider, Content } = Layout;
 
 function useCompactLayout() {
@@ -418,7 +419,7 @@ export default function FusionApp() {
           }}
           className="brand"
         >
-          <img src={logo} alt="Changd" />
+          <img src={themeAdapter.resolved === "dark" ? logoDark : logoLight} alt="Changd Fusion" />
           <span className="brand-name">Changd <span>Fusion</span></span>
         </a>
         <Space className="desktop-account-actions">
