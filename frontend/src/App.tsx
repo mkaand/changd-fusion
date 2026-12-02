@@ -42,6 +42,8 @@ import { SelectedAreaPicker } from "./SelectedAreaPicker";
 import { isValidCaptureArea } from "./capture-area";
 import { MonitorUrlActions } from "./MonitorUrlActions";
 import { ManualRunStatus } from "./ManualRunStatus";
+import { MonitorDeletionStatus, useMonitorDeletions } from "./MonitorDeletionStatus";
+import { VersionStamp } from "./VersionStamp";
 const History = lazy(() =>
   import("./History").then((m) => ({ default: m.History })),
 );
@@ -205,6 +207,8 @@ export default function FusionApp() {
       if (kind === "manual") setManualRefreshing(false);
     }
   }, []);
+  const { jobs: deletionJobs, beginDeletion, hasActiveDeletion, connectionError: deletionStatusError } =
+    useMonitorDeletions(Boolean(user && !user.public_access), () => void reload("mutation"));
   useEffect(() => {
     void getUser();
   }, [getUser]);
@@ -358,23 +362,33 @@ export default function FusionApp() {
       void message.error((e as Error).message);
     }
   };
-  const remove = (m: any) =>
-    Modal.confirm({
+  const remove = (m: any) => {
+    if (hasActiveDeletion) {
+      void message.warning("Another monitor deletion is running. Check its status before deleting another.");
+      return;
+    }
+    return Modal.confirm({
       title: "Delete monitor and history?",
-      content: "This action cannot be undone.",
+      content: "This action cannot be undone. Deletion will continue if you leave or reload this page.",
       okButtonProps: { danger: true },
       onOk: async () => {
-        await api("/jobs/" + m.id, "DELETE");
-        await reload("mutation");
+        try {
+          await beginDeletion(m.id);
+          void message.info("Deletion started. Progress is shown on the page.");
+        } catch (error) {
+          void message.error((error as Error).message);
+          throw error;
+        }
       },
     });
+  };
   if (authLoading)
     return (
       <div className="center">
         <Spin />
       </div>
     );
-  if (!user) return <Login onSuccess={() => void getUser()} />;
+  if (!user) return <><Login onSuccess={() => void getUser()} /><VersionStamp /></>;
   const publicWorkspace = Boolean(user.public_access);
   const current = monitors.find((m) => m.id === selected?.id) ?? selected;
   const filteredMonitors = filterMonitors(monitors, query, stateFilter);
@@ -842,6 +856,8 @@ export default function FusionApp() {
       >
         <MonitorForm form={form} channels={channels} monitorId={editing?.id} useDefaults={false} />
       </Modal>}
+      <MonitorDeletionStatus jobs={deletionJobs} connectionError={deletionStatusError} />
+      <VersionStamp />
     </Layout>
   );
 }

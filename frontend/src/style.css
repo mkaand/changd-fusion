@@ -713,3 +713,25 @@ details {
   background: #e5f0fd; border-color: #9db8dd;
 }
 :root[data-theme="dark"] .header .brand-name > span { color: #30baff; }
+
+/* Compact, theme-aware status surfaces. No input or footer is obscured. */
+.fusion-version-stamp {
+  position: fixed; z-index: 5;
+  right: max(9px, env(safe-area-inset-right));
+  bottom: max(8px, env(safe-area-inset-bottom));
+  font-size: 10px; line-height: 1.2; letter-spacing: .01em;
+  color: #657281; opacity: .76; pointer-events: none;
+  font-variant-numeric: tabular-nums;
+}
+:root[data-theme="dark"] .fusion-version-stamp { color: #9cb0c5; }
+.monitor-deletion-status {
+  position: fixed; z-index: 6;
+  bottom: calc(max(8px, env(safe-area-inset-bottom)) + 26px);
+  left: max(12px, env(safe-area-inset-left));
+  width: min(440px, calc(100vw - 24px));
+  max-height: 38dvh; overflow: auto;
+}
+.monitor-deletion-status .ant-alert { box-shadow: 0 3px 15px rgb(0 0 0 / 12%); }
+@media (max-width: 767px) {
+  .monitor-deletion-status { width: calc(100vw - max(12px, env(safe-area-inset-left)) - max(12px, env(safe-area-inset-right))); }
+}

@@ -8,7 +8,7 @@ import { existsSync, readFileSync, writeFileSync, unlinkSync, mkdirSync } from "
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { openSimpleDatabase, getMonitor, listMonitors, saveMonitor, transaction, newId, userCount } from "./db.mjs";
-import { deleteMonitorInWorker } from "./monitor-deletion.mjs";
+import { createMonitorDeletionJobs } from "./monitor-deletion-jobs.mjs";
 import { FusionEngine } from "./engine.mjs";
 import { queueChannelTest } from "./channel-tests.mjs";
 import { listDeliveries, retryDelivery } from "./deliveries.mjs";
@@ -41,6 +41,7 @@ if(!getMeta("channel_key")){
   setMeta("channel_key",CHANNEL_KEY);
 }
 const policy=new EgressPolicy(),engine=new FusionEngine(db,{dataDir:DATA,publicUrl:PUBLIC_URL,channelKey:CHANNEL_KEY});
+const deletionJobs=createMonitorDeletionJobs(db,{filename:path.join(DATA,"fusion.sqlite")});
 const storage=new Storage(path.join(DATA,"artifacts"));
 const cfg={NODE_ENV:"production",DATABASE_URL:"unused",JWT_SECRET,CHANNEL_KEY,PORT,PUBLIC_URL,DATA_DIR:DATA,
   REGISTRATION_ENABLED:"false",HISTORY_DAYS:90,CAPTURE_TIMEOUT_MS:30000,CHROMIUM_CONCURRENCY:1,
@@ -301,24 +302,26 @@ app.put(api+"/jobs/:id",safe(async(req,res)=>{
   });
   res.json(withChannels(getMonitor(db,m.id,req.user.user_id)));
 }));
-let monitorDeletionActive = false;
-app.delete(api+"/jobs/:id",safe(async(req,res)=>{
+// An HTTP request must not remain open for a potentially long SQLite cascade.
+// Receipts survive browser disconnects and Node restarts in existing metadata.
+app.get(api+"/monitor-deletions",requireAccountSession,(req,res)=>{
+  res.json({items:deletionJobs.list(req.user.user_id)});
+});
+app.post(api+"/jobs/:id/deletion",requireAccountSession,safe(async(req,res)=>{
   const m=owner(req,req.params.id);
   if(engine.browser.status.capture)throw replyError(409,"Capture running; retry after completion");
-  if(monitorDeletionActive)throw replyError(409,"Another monitor deletion is in progress");
-  monitorDeletionActive = true;
-  const started = Date.now();
-  try {
-    const deleted = await deleteMonitorInWorker(path.join(DATA,"fusion.sqlite"),m.id,m.user_id);
-    if(deleted !== 1)throw replyError(404,"Monitor not found");
-    console.log(JSON.stringify({operation:"monitor_delete",status:"ok",duration_ms:Date.now()-started}));
-    res.json({ok:true});
-  } catch(error) {
-    console.error(JSON.stringify({operation:"monitor_delete",status:"failed",duration_ms:Date.now()-started,code:error.code??"worker_error"}));
-    throw error;
-  } finally {
-    monitorDeletionActive = false;
-  }
+  const result=deletionJobs.begin({userId:m.user_id,monitorId:m.id,monitorName:m.name});
+  res.status(202).json(result.job);
+}));
+// Keep the former DELETE contract for external clients. The browser uses the
+// non-blocking POST receipt API above instead.
+app.delete(api+"/jobs/:id",requireAccountSession,safe(async(req,res)=>{
+  const m=owner(req,req.params.id);
+  if(engine.browser.status.capture)throw replyError(409,"Capture running; retry after completion");
+  const result=deletionJobs.begin({userId:m.user_id,monitorId:m.id,monitorName:m.name});
+  const finished=await result.completed;
+  if(finished.status!=="succeeded")throw replyError(409,"Monitor deletion failed; check deletion status");
+  res.json({ok:true});
 }));
 app.post(api+"/jobs/:id/reset",safe(async(req,res)=>{
   const m=owner(req,req.params.id);
