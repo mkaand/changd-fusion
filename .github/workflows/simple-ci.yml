@@ -121,7 +121,27 @@ jobs:
           docker compose config --services | grep -qx fusion
           docker compose exec -T fusion node -e \
             'const { DatabaseSync }=require("node:sqlite");const db=new DatabaseSync("/data/fusion.sqlite");if(db.prepare("SELECT count(*) n FROM monitors").get().n!==1)process.exit(1);db.close()'
-          unset monitor
+          # Verify the public one-container install exposes durable async deletion.
+          monitor_id="$(curl --fail --silent --show-error -b /tmp/fusion-simple-cookies \
+            http://127.0.0.1:8127/api/v1/jobs | jq -er '.[0].id')"
+          deletion="$(curl --fail --silent --show-error -b /tmp/fusion-simple-cookies \
+            -H 'X-Fusion-Request: 1' -H 'Content-Type: application/json' \
+            -d '{}' "http://127.0.0.1:8127/api/v1/jobs/$monitor_id/deletion")"
+          request_id="$(jq -er '.id' <<<"$deletion")"
+          jq -e --arg monitor_id "$monitor_id" \
+            '.status=="running" and .monitor_id==$monitor_id' <<<"$deletion"
+          deletion_ok=0
+          for _ in $(seq 1 30); do
+            status="$(curl --fail --silent --show-error -b /tmp/fusion-simple-cookies \
+              http://127.0.0.1:8127/api/v1/monitor-deletions)"
+            if jq -e --arg id "$request_id" '.items | any(.id==$id and .status=="succeeded")' <<<"$status" >/dev/null; then deletion_ok=1; break; fi
+            curl --fail --silent http://127.0.0.1:8127/api/v1/health | jq -e '.status=="ok"'
+            sleep 1
+          done
+          test "$deletion_ok" = 1
+          curl --fail --silent --show-error -b /tmp/fusion-simple-cookies \
+            http://127.0.0.1:8127/api/v1/jobs | jq -e 'length==0'
+          unset monitor monitor_id deletion request_id deletion_ok status
 
   publish-image:
     name: Publish immutable Simple image
