@@ -32,7 +32,7 @@ jobs:
           set -euo pipefail
           for file in simple/*.mjs; do node --check "$file"; done
       - name: SQLite and queue regression tests
-        run: node --test simple/db.test.mjs simple/browser-queue.test.mjs simple/monitor-deletion.test.mjs
+        run: node --test simple/db.test.mjs simple/browser-queue.test.mjs simple/monitor-deletion.test.mjs simple/monitor-deletion-jobs.test.mjs
       - name: Immutable updater regression tests
         run: bash deploy/simple-updater.test.sh
       - name: Validate one-service Compose
