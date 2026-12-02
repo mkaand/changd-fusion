@@ -23,6 +23,9 @@ test('compatible SQLite indexes serve authorization and due-work queries', () =>
     assert.match(plan(delivery,[Date.now()]),/outbox_delivery_due/);
     assert.match(plan(digest,[Date.now()]),/notification_digests_due/);
     assert.match(plan(fingerprint,['monitor','fingerprint',Date.now()]),/events_notification_fingerprint/);
+    assert.match(plan("SELECT 1 FROM events WHERE before_id=?",["capture"]),/events_before_capture/);
+    assert.match(plan("SELECT 1 FROM events WHERE after_id=?",["capture"]),/events_after_capture/);
+    assert.match(plan("SELECT 1 FROM notification_digests WHERE latest_event_id=?",["event"]),/notification_digests_latest_event/);
     db.close();db=openSimpleDatabase(filename);
     assert.equal(db.prepare("SELECT value FROM metadata WHERE key='schema_version'").get().value,'2');
     assert.equal(db.prepare('PRAGMA synchronous').get().synchronous,2);
