@@ -8,6 +8,7 @@ import { existsSync, readFileSync, writeFileSync, unlinkSync, mkdirSync } from "
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { openSimpleDatabase, getMonitor, listMonitors, saveMonitor, transaction, newId, userCount } from "./db.mjs";
+import { deleteMonitorInWorker } from "./monitor-deletion.mjs";
 import { FusionEngine } from "./engine.mjs";
 import { queueChannelTest } from "./channel-tests.mjs";
 import { listDeliveries, retryDelivery } from "./deliveries.mjs";
@@ -300,11 +301,24 @@ app.put(api+"/jobs/:id",safe(async(req,res)=>{
   });
   res.json(withChannels(getMonitor(db,m.id,req.user.user_id)));
 }));
+let monitorDeletionActive = false;
 app.delete(api+"/jobs/:id",safe(async(req,res)=>{
   const m=owner(req,req.params.id);
   if(engine.browser.status.capture)throw replyError(409,"Capture running; retry after completion");
-  db.prepare("DELETE FROM monitors WHERE id=? AND user_id=?").run(m.id,m.user_id);
-  res.json({ok:true});
+  if(monitorDeletionActive)throw replyError(409,"Another monitor deletion is in progress");
+  monitorDeletionActive = true;
+  const started = Date.now();
+  try {
+    const deleted = await deleteMonitorInWorker(path.join(DATA,"fusion.sqlite"),m.id,m.user_id);
+    if(deleted !== 1)throw replyError(404,"Monitor not found");
+    console.log(JSON.stringify({operation:"monitor_delete",status:"ok",duration_ms:Date.now()-started}));
+    res.json({ok:true});
+  } catch(error) {
+    console.error(JSON.stringify({operation:"monitor_delete",status:"failed",duration_ms:Date.now()-started,code:error.code??"worker_error"}));
+    throw error;
+  } finally {
+    monitorDeletionActive = false;
+  }
 }));
 app.post(api+"/jobs/:id/reset",safe(async(req,res)=>{
   const m=owner(req,req.params.id);

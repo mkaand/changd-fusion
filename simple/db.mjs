@@ -24,12 +24,17 @@ export function openSimpleDatabase(filename) {
     "CREATE INDEX IF NOT EXISTS captures_screenshot_auth ON captures(screenshot,monitor_id) WHERE screenshot IS NOT NULL;",
     "CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY,monitor_id TEXT NOT NULL REFERENCES monitors(id) ON DELETE CASCADE,before_id TEXT REFERENCES captures(id),after_id TEXT REFERENCES captures(id),status TEXT NOT NULL,payload TEXT NOT NULL CHECK(json_valid(payload)),created_at INTEGER NOT NULL);",
     "CREATE INDEX IF NOT EXISTS events_monitor_date ON events(monitor_id,created_at DESC);",
+    // Child-side foreign keys need indexes: deleting one capture otherwise
+    // scans every event for before_id and after_id references.
+    "CREATE INDEX IF NOT EXISTS events_before_capture ON events(before_id);",
+    "CREATE INDEX IF NOT EXISTS events_after_capture ON events(after_id);",
     "CREATE INDEX IF NOT EXISTS events_diff_screenshot_auth ON events(json_extract(payload,'$.diff_screenshot'),monitor_id) WHERE json_extract(payload,'$.diff_screenshot') IS NOT NULL;",
     "CREATE INDEX IF NOT EXISTS events_notification_fingerprint ON events(monitor_id,json_extract(payload,'$.notification_fingerprint'),created_at) WHERE json_extract(payload,'$.notification_fingerprint') IS NOT NULL;",
     "CREATE TABLE IF NOT EXISTS outbox (id TEXT PRIMARY KEY,event_id TEXT NOT NULL REFERENCES events(id) ON DELETE CASCADE,channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,attempts INTEGER NOT NULL DEFAULT 0,status TEXT NOT NULL DEFAULT 'pending',next_attempt INTEGER NOT NULL,payload TEXT NOT NULL DEFAULT '{}',UNIQUE(event_id,channel_id));",
     "CREATE INDEX IF NOT EXISTS outbox_delivery_due ON outbox(next_attempt) WHERE status IN ('pending','failed') AND attempts<5;",
     "CREATE TABLE IF NOT EXISTS notification_digests (monitor_id TEXT NOT NULL REFERENCES monitors(id) ON DELETE CASCADE,channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,first_event_at INTEGER NOT NULL,last_event_at INTEGER NOT NULL,event_count INTEGER NOT NULL,latest_event_id TEXT REFERENCES events(id) ON DELETE CASCADE,due_at INTEGER NOT NULL,PRIMARY KEY(monitor_id,channel_id));",
     "CREATE INDEX IF NOT EXISTS notification_digests_due ON notification_digests(due_at);",
+    "CREATE INDEX IF NOT EXISTS notification_digests_latest_event ON notification_digests(latest_event_id);",
     "CREATE TABLE IF NOT EXISTS channel_test_deliveries (id TEXT PRIMARY KEY,channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,status TEXT NOT NULL DEFAULT 'pending',attempts INTEGER NOT NULL DEFAULT 0,next_attempt INTEGER NOT NULL,created_at INTEGER NOT NULL,payload TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(payload)));",
     "CREATE INDEX IF NOT EXISTS channel_test_deliveries_due ON channel_test_deliveries(next_attempt) WHERE status IN ('pending','failed') AND attempts<5;"
   ].join("\n"));
