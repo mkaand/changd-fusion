@@ -89,8 +89,11 @@ export function createMonitorDeletionJobs(db, { filename, deleteFn = deleteMonit
         return publicJob(entry ?? { ...job, ...result, finished_at: new Date(now).toISOString() });
       })
       .catch((error) => {
+        // A detached HTTP operation must never leave an unhandled rejection
+        // that can terminate the whole Node process if receipt persistence fails.
         log.error?.(JSON.stringify({ operation: "monitor_delete", status: "receipt_error", code: safeError(error) }));
-        throw error;
+        return publicJob({ ...job, status: "failed", error_code: "receipt_write_failed",
+          finished_at: new Date(clock()).toISOString() });
       })
       .finally(() => { if (active?.job.id === job.id) active = null; });
     active = { job, userId, completed };
