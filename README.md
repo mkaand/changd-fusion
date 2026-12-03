@@ -9,7 +9,7 @@
 One Docker container · SQLite WAL · Chromium / Playwright · Responsive light & dark UI · Telegram & email alerts
 
 [![CI](https://github.com/mkaand/changd-fusion/actions/workflows/simple-ci.yml/badge.svg?branch=master)](https://github.com/mkaand/changd-fusion/actions/workflows/simple-ci.yml)
-[![Release](https://img.shields.io/badge/release-v0.4.14-blue)](https://github.com/mkaand/changd-fusion/commits/master)
+[![Release](https://img.shields.io/badge/release-v0.4.15-blue)](https://github.com/mkaand/changd-fusion/commits/master)
 [![Docker](https://img.shields.io/badge/Docker-single--container-2496ED?logo=docker&logoColor=white)](#architecture)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](license)
 [![Built with Codex](https://img.shields.io/badge/AI--assisted-OpenAI%20Codex-6E56CF)](#origins-credits-and-development)
@@ -225,6 +225,14 @@ For older PostgreSQL installations, the optional one-time `simple/export-pg.mjs`
 
 Core runtime dependencies and shipped filter snapshots are pinned or verified. The design favors predictable behavior, isolated browser operations, clean cancellation, and preservation of captures and history.
 
+## JSON API field selection (v0.4.15)
+
+API / JSON monitors can preview the current response and choose one or more key paths (e.g. `$.Answer[*].data`). Only selected values contribute to the text baseline, comparison, history and change notifications. When no field is selected, existing full-JSON comparison behavior is preserved. Arrays default to unordered set semantics to ignore irrelevant ordering and duplicates; users can explicitly select ordered mode. The `$.Answer[*].data` path detects changes in DNS IPv4 membership without reacting to TTL fluctuations. Missing selected fields or invalid JSON fail the capture without replacing the previous baseline.
+
+The preview uses the existing SSRF-protected server-side HTTP fetch and is available to authenticated account users. Paths use a restricted subset of JSONPath without executable expressions or filters. No new services or migrations are required.
+
+Monitor list page sizes are 25 by default with 50 and 100 choices, including mobile cards.
+
 ## Monitor deletion and status
 
 Large monitor histories are deleted by an isolated SQLite worker. The web interface starts the delete using `POST /api/v1/jobs/:id/deletion`, receives an immediate 202 receipt, and polls authenticated `GET /api/v1/monitor-deletions` for running/succeeded/failed/interrupted status. Deletion continues after the browser leaves or refreshes. Receipts are bounded and persisted in the existing SQLite metadata table; a restart reconciles interrupted operations with committed state without automatically repeating destructive work. Legacy `DELETE /api/v1/jobs/:id` remains available, but browser clients should use the asynchronous receipt API. All operations are contained in the standard single Docker container with no extra service or database migration.
@@ -236,7 +244,7 @@ The small bottom-right version label uses the same validated frontend build meta
 The Concept A CF/radar branding uses SVG light/dark marks, a theme-adaptive header wordmark, and matching browser / mobile app icons. The UI continues using a single frontend with no changes to SQLite, browser capture, or the updater runtime contract.
 
 
-**Feature-complete and in maintenance.** Changd Fusion v0.4.14 represents the consolidated Simple/SQLite architecture and the principal monitoring features described above. Future updates may include targeted fixes, security and dependency maintenance, documentation improvements, and small quality-of-life enhancements. This does not imply that every website or anti-bot protection is compatible with every capture mode.
+**Feature-complete and in maintenance.** Changd Fusion v0.4.15 represents the consolidated Simple/SQLite architecture and the principal monitoring features described above. Future updates may include targeted fixes, security and dependency maintenance, documentation improvements, and small quality-of-life enhancements. This does not imply that every website or anti-bot protection is compatible with every capture mode.
 
 Contributions, reproducible bug reports, and documentation improvements are welcome through [GitHub Issues](https://github.com/mkaand/changd-fusion/issues).
 

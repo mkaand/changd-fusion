@@ -12,6 +12,7 @@ import {
   Space,
   Modal,
   Form,
+  Pagination,
   Alert,
   Empty,
   Spin,
@@ -101,6 +102,8 @@ function retainUnchanged<T extends { id: string }>(previous: T[], next: T[]) {
 export default function FusionApp() {
   const themeAdapter = useThemeAdapter();
   const compactLayout = useCompactLayout();
+  const [pageSize, setPageSize] = useState(25);
+  const [monitorPage, setMonitorPage] = useState(1);
   const [query, setQuery] = useState(""),
     [stateFilter, setStateFilter] = useState<string>();
   const { message } = AntApp.useApp();
@@ -660,7 +663,7 @@ export default function FusionApp() {
                     aria-label="Search monitors"
                     placeholder="Search name or URL"
                     value={query}
-                    onChange={(e) => setQuery(e.target.value)}
+                    onChange={(e) => { setQuery(e.target.value); setMonitorPage(1); }}
                     allowClear
                   />
                   <Select
@@ -668,7 +671,7 @@ export default function FusionApp() {
                     placeholder="All statuses"
                     allowClear
                     value={stateFilter}
-                    onChange={setStateFilter}
+                    onChange={(next) => { setStateFilter(next); setMonitorPage(1); }}
                     className="status-filter"
                     options={monitorStates.map((value) => ({
                       value,
@@ -683,7 +686,7 @@ export default function FusionApp() {
                     ) : filteredMonitors.length === 0 ? (
                       <Card><Empty description="Create a monitor to track text and visual changes together." /></Card>
                     ) : (
-                      filteredMonitors.map((m) => (
+                      filteredMonitors.slice((monitorPage - 1) * pageSize, monitorPage * pageSize).map((m) => (
                         <Card key={m.id} className="monitor-card" size="small">
                           <div className="monitor-card-heading">
                             <Button type="link" className="monitor-card-name" onClick={() => void detail(m.id)}>
@@ -728,6 +731,13 @@ export default function FusionApp() {
                         </Card>
                       ))
                     )}
+                    {filteredMonitors.length > 0 && <Pagination
+                      className="mobile-monitor-pagination"
+                      size="small" current={Math.min(monitorPage, Math.max(1, Math.ceil(filteredMonitors.length / pageSize)))}
+                      pageSize={pageSize} total={filteredMonitors.length}
+                      showSizeChanger pageSizeOptions={["25","50","100"]}
+                      onChange={(page, size) => { setMonitorPage(page); setPageSize(size); }}
+                    />}
                   </section>
                 ) : (
                 <Card className="monitor-table-card">
@@ -736,7 +746,12 @@ export default function FusionApp() {
                     loading={initialLoading}
                     dataSource={filteredMonitors}
                     scroll={{ x: 1000 }}
-                    pagination={{ pageSize: 10, hideOnSinglePage: true }}
+                    pagination={{
+                       current: Math.min(monitorPage, Math.max(1, Math.ceil(filteredMonitors.length / pageSize))),
+                       pageSize, showSizeChanger: true, pageSizeOptions: ["25","50","100"],
+                       hideOnSinglePage: false, showTotal: (total) => total + " monitors",
+                       onChange: (page, size) => { setMonitorPage(page); setPageSize(size); },
+                     }}
                     locale={{
                       emptyText: (
                         <Empty description="Create a monitor to track text and visual changes together." />

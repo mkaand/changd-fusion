@@ -16,6 +16,7 @@ import {
 import { checkDimensions, pngDimensions } from "./image.js";
 import type { Config } from "./config.js";
 import { effectiveCaptureTimeout } from "./capture-timeout.js";
+import { stableJSON, selectJsonFields, type JsonArrayOrder } from "./json-fields.js";
 import { jinaReaderText } from "./jina-reader.js";
 import { applySelectedTextRule, readableJinaLines, type SelectedTextRule } from "./selected-text.js";
 import { captureAreaSchema, cropCaptureArea, type CaptureArea } from "./capture-area.js";
@@ -26,6 +27,8 @@ export type Monitor = {
   name: string;
   url: string;
   kind: "browser" | "html" | "api" | "file";
+  json_paths?: string[];
+  json_array_order?: JsonArrayOrder;
   file_baseline?: string | null;
   text_enabled: boolean;
   text_direction?: "added" | "removed" | "both";
@@ -344,16 +347,6 @@ export function validateJinaReaderContent(body: Buffer) {
   if (!text || (text.length < 600 && (accessFailure || challenge)) || (challenge && accessFailure)) throw new HttpError(422, "Reader content could not be verified. Keep the existing baseline and retry.");
   return text;
 }
-function stableJSON(value: any): any {
-  if (Array.isArray(value)) return value.map(stableJSON);
-  if (value && typeof value === "object")
-    return Object.fromEntries(
-      Object.keys(value)
-        .sort()
-        .map((k) => [k, stableJSON(value[k])]),
-    );
-  return value;
-}
 export async function capture(
   m: Monitor,
   cfg: Config,
@@ -399,7 +392,10 @@ export async function capture(
         : await safeFetch(m.url, policy, captureTimeoutMs);
       const text =
         m.kind === "api"
-          ? JSON.stringify(stableJSON(JSON.parse(response.body.toString())), null, 2)
+          ? JSON.stringify(
+              m.json_paths?.length
+                ? selectJsonFields(JSON.parse(response.body.toString()), m.json_paths, m.json_array_order)
+                : stableJSON(JSON.parse(response.body.toString())), null, 2)
           : response.body.toString();
       finishTimings();
       return { text: normalizeText(text, m), screenshot: null, timings };

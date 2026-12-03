@@ -50,6 +50,8 @@ export const captureFailureCodes = [
   "selector_ambiguous",
   "selected_text_missing",
   "selected_text_ambiguous",
+  "json_selection_missing",
+  "json_invalid_response",
   "element_not_visible",
   "element_unstable",
   "screenshot_timeout",
@@ -119,6 +121,10 @@ export function captureFailure(
   stage: CaptureStage,
 ): CaptureFailure {
   if (error instanceof CaptureFailure) return error;
+  if (error instanceof Error && "code" in error && error.code === "json_selection_missing_path")
+    return new CaptureFailure(stage, "json_selection_missing", "Selected JSON path is missing. Check the JSON Preview and update the selection.");
+  if (error instanceof SyntaxError && stage === "navigation")
+    return new CaptureFailure(stage, "json_invalid_response", "The JSON response could not be parsed; the existing baseline was preserved.");
   if (error instanceof HttpError) {
     const message = error.message;
     if (/Selected text is ambiguous/.test(message))
