@@ -33,6 +33,7 @@ import {
 } from "@ant-design/icons";
 import { api, percent } from "./api";
 import { monitorState, monitorStateColor, monitorStates, filterMonitors, isMonitorFailure } from "./monitor-status";
+import { DEFAULT_MONITOR_PAGE_SIZE, MONITOR_PAGE_SIZE_OPTIONS } from "./monitor-pagination";
 import { useThemeAdapter } from "./theme";
 import { AllMyThemeControls } from "./AllMyThemeControls";
 import { Login } from "./Login";
@@ -102,7 +103,7 @@ function retainUnchanged<T extends { id: string }>(previous: T[], next: T[]) {
 export default function FusionApp() {
   const themeAdapter = useThemeAdapter();
   const compactLayout = useCompactLayout();
-  const [pageSize, setPageSize] = useState(25);
+  const [pageSize, setPageSize] = useState(DEFAULT_MONITOR_PAGE_SIZE);
   const [monitorPage, setMonitorPage] = useState(1);
   const [query, setQuery] = useState(""),
     [stateFilter, setStateFilter] = useState<string>();
@@ -735,7 +736,7 @@ export default function FusionApp() {
                       className="mobile-monitor-pagination"
                       size="small" current={Math.min(monitorPage, Math.max(1, Math.ceil(filteredMonitors.length / pageSize)))}
                       pageSize={pageSize} total={filteredMonitors.length}
-                      showSizeChanger pageSizeOptions={["25","50","100"]}
+                      showSizeChanger pageSizeOptions={[...MONITOR_PAGE_SIZE_OPTIONS]}
                       onChange={(page, size) => { setMonitorPage(page); setPageSize(size); }}
                     />}
                   </section>
@@ -748,7 +749,7 @@ export default function FusionApp() {
                     scroll={{ x: 1000 }}
                     pagination={{
                        current: Math.min(monitorPage, Math.max(1, Math.ceil(filteredMonitors.length / pageSize))),
-                       pageSize, showSizeChanger: true, pageSizeOptions: ["25","50","100"],
+                       pageSize, showSizeChanger: true, pageSizeOptions: [...MONITOR_PAGE_SIZE_OPTIONS],
                        hideOnSinglePage: false, showTotal: (total) => total + " monitors",
                        onChange: (page, size) => { setMonitorPage(page); setPageSize(size); },
                      }}

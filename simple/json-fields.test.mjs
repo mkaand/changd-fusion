@@ -34,12 +34,12 @@ test("DNS selected wildcard ignores TTL and answer order, but detects changed IP
 test("full JSON stays the default; selecting a key is explicit, schema-validated and kind-scoped",()=>{
   const args={name:"DNS",url:"https://dns.google/resolve?name=hls.ibb.gov.tr&type=A",kind:"api",
     text_enabled:true,visual_enabled:false};
-  assert.deepEqual(monitorInput(args).json_paths,[]);
+  assert.deepEqual(monitorInput.parse(args).json_paths,[]);
   assert.equal(monitorInput(args).json_array_order,"unordered");
-  assert.deepEqual(monitorInput({...args,json_paths:[path]}).json_paths,[path]);
-  assert.throws(()=>monitorInput({...args,kind:"browser",json_paths:[path]}));
-  assert.throws(()=>monitorInput({...args,json_paths:["$..Answer"]}));
-  assert.throws(()=>monitorInput({...args,json_paths:[path,path]}));
+  assert.deepEqual(monitorInput.parse({...args,json_paths:[path]}).json_paths,[path]);
+  assert.throws(()=>monitorInput.parse({...args,kind:"browser",json_paths:[path]}));
+  assert.throws(()=>monitorInput.parse({...args,json_paths:["$..Answer"]}));
+  assert.throws(()=>monitorInput.parse({...args,json_paths:[path,path]}));
 });
 
 test("path parser supports nested fields, explicit indexes and quoted keys; rejects expressions",()=>{

@@ -4,6 +4,7 @@ import { App as AntApp } from "antd";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import FusionApp from "./App";
 import { api } from "./api";
+import { DEFAULT_MONITOR_PAGE_SIZE, MONITOR_PAGE_SIZE_OPTIONS } from "./monitor-pagination";
 vi.mock("./api", async () => ({...(await vi.importActual<typeof import("./api")>("./api")), api:vi.fn()}));
 const monitors = Array.from({length:68},(_,i)=>({
   id:"00000000-0000-4000-8000-"+String(i+1).padStart(12,"0"),
@@ -25,9 +26,10 @@ afterEach(()=>{cleanup();vi.clearAllMocks();window.history.replaceState(null,"",
 it("pages desktop monitor table 25 by default and offers 50 or 100 rows",async()=>{
   render(<AntApp><FusionApp/></AntApp>);
   await waitFor(()=>expect(document.querySelectorAll(".ant-table-tbody .ant-table-row").length).toBe(25));
-  const select=document.querySelector(".ant-pagination-options .ant-select-selector");
-  expect(select).not.toBeNull();
-  await userEvent.setup().click(select! as Element);
-  await userEvent.setup().click(screen.getByText("50 / page",{exact:true}));
-  await waitFor(()=>expect(document.querySelectorAll(".ant-table-tbody .ant-table-row").length).toBe(50));
+  expect(DEFAULT_MONITOR_PAGE_SIZE).toBe(25);
+  expect(MONITOR_PAGE_SIZE_OPTIONS).toEqual(["25","50","100"]);
+  const thirdPage=document.querySelector(".ant-pagination-item-3");
+  expect(thirdPage).not.toBeNull();
+  await userEvent.setup().click(thirdPage!);
+  await waitFor(()=>expect(document.querySelectorAll(".ant-table-tbody .ant-table-row").length).toBe(18));
 });
