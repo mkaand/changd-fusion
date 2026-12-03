@@ -396,6 +396,7 @@ export default function FusionApp() {
   const publicWorkspace = Boolean(user.public_access);
   const current = monitors.find((m) => m.id === selected?.id) ?? selected;
   const filteredMonitors = filterMonitors(monitors, query, stateFilter);
+  const visibleMonitorPage = Math.min(monitorPage, Math.max(1, Math.ceil(filteredMonitors.length / pageSize)));
   const navigation = (
     <Menu
       selectedKeys={[page === "detail" ? "jobs" : page]}
@@ -687,7 +688,7 @@ export default function FusionApp() {
                     ) : filteredMonitors.length === 0 ? (
                       <Card><Empty description="Create a monitor to track text and visual changes together." /></Card>
                     ) : (
-                      filteredMonitors.slice((monitorPage - 1) * pageSize, monitorPage * pageSize).map((m) => (
+                      filteredMonitors.slice((visibleMonitorPage - 1) * pageSize, visibleMonitorPage * pageSize).map((m) => (
                         <Card key={m.id} className="monitor-card" size="small">
                           <div className="monitor-card-heading">
                             <Button type="link" className="monitor-card-name" onClick={() => void detail(m.id)}>
@@ -734,7 +735,7 @@ export default function FusionApp() {
                     )}
                     {filteredMonitors.length > 0 && <Pagination
                       className="mobile-monitor-pagination"
-                      size="small" current={Math.min(monitorPage, Math.max(1, Math.ceil(filteredMonitors.length / pageSize)))}
+                      size="small" current={visibleMonitorPage}
                       pageSize={pageSize} total={filteredMonitors.length}
                       showSizeChanger pageSizeOptions={[...MONITOR_PAGE_SIZE_OPTIONS]}
                       onChange={(page, size) => { setMonitorPage(page); setPageSize(size); }}
@@ -748,7 +749,7 @@ export default function FusionApp() {
                     dataSource={filteredMonitors}
                     scroll={{ x: 1000 }}
                     pagination={{
-                       current: Math.min(monitorPage, Math.max(1, Math.ceil(filteredMonitors.length / pageSize))),
+                       current: visibleMonitorPage,
                        pageSize, showSizeChanger: true, pageSizeOptions: [...MONITOR_PAGE_SIZE_OPTIONS],
                        hideOnSinglePage: false, showTotal: (total) => total + " monitors",
                        onChange: (page, size) => { setMonitorPage(page); setPageSize(size); },

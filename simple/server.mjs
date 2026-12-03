@@ -304,7 +304,10 @@ app.put(api+"/jobs/:id",safe(async(req,res)=>{
   await policy.target(input.url);
   const {channel_ids=[],...config}=input;
   const noReset=new Set(["name","interval_seconds","enabled","paused","notify_failures","failure_alert_mode","notify_attention","notification_enabled","muted_until","notification_cooldown_seconds","notification_mode","digest_window_seconds","visual_threshold","pixel_threshold","step_budget_ms","capture_timeout_ms","text_direction"]);
-  const changed=Object.entries(config).some(([key,val])=>!noReset.has(key)&&JSON.stringify(old[key])!==JSON.stringify(val));
+  // Legacy monitors have no JSON-selection fields. Treat their absent values
+  // as the new full-JSON defaults so a no-op edit preserves capture history.
+  const prior={...old,json_paths:old.json_paths??[],json_array_order:old.json_array_order??"unordered"};
+  const changed=Object.entries(config).some(([key,val])=>!noReset.has(key)&&JSON.stringify(prior[key])!==JSON.stringify(val));
   const m={...old,...config,monitor_state:changed?"waiting_baseline":old.monitor_state,baseline_id:changed?null:old.baseline_id,latest_capture_id:changed?null:old.latest_capture_id,next_run:new Date().toISOString()};
   transaction(db,()=>{
     saveMonitor(db,m,req.user.user_id,{replace:true});
