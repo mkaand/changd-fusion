@@ -735,3 +735,11 @@ details {
 @media (max-width: 767px) {
   .monitor-deletion-status { width: calc(100vw - max(12px, env(safe-area-inset-left)) - max(12px, env(safe-area-inset-right))); }
 }
+
+/* JSON key preview, bounded tree on desktop and mobile. */
+.json-field-picker { display:flex; flex-direction:column; gap:10px; margin-bottom:16px; }
+.json-preview-tree { max-height:min(52dvh, 440px); overflow:auto; padding:12px; border:1px solid var(--fusion-border, #d7dfe9); border-radius:8px; }
+.json-preview-node { display:inline-flex; align-items:baseline; gap:10px; min-width:0; }
+.json-preview-node .ant-typography { font-size:12px; max-width:300px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.json-monitoring-controls { padding:12px 0; }
+.mobile-monitor-pagination { display:flex; justify-content:center; padding:12px 0 28px; flex-wrap:wrap; }

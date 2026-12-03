@@ -3,6 +3,7 @@ import { Decimal } from "decimal.js";
 import { captureAreaSchema } from "./capture-area.js";
 import { stepsSchema } from "./browser-steps.js";
 import { captureTimeoutSchema } from "./capture-timeout.js";
+import { validJsonPath } from "./json-fields.js";
 // Shared, strict monitor validation used by the single-container SQLite API.
 const uuid = z.string().uuid();
 const threshold = z
@@ -22,6 +23,9 @@ export const monitorInput = z
     name: z.string().trim().min(1).max(120),
     url: z.string().url().max(2048),
     kind: z.enum(["browser", "html", "api", "file"]).default("browser"),
+    json_paths: z.array(z.string().max(240).refine(validJsonPath, "Invalid JSON field path"))
+      .max(20).refine(paths => new Set(paths).size === paths.length, "Duplicate JSON paths").default([]),
+    json_array_order: z.enum(["unordered", "ordered"]).default("unordered"),
     text_enabled: z.boolean().default(true),
     text_direction: z.enum(["added", "removed", "both"]).default("both"),
     text_source: z.enum(["direct", "jina", "markdown_new"]).default("direct"),
@@ -103,6 +107,9 @@ export const monitorInput = z
   })
   .refine((m) => m.capture_mode !== "selected_area" || (m.kind === "browser" && m.visual_enabled), {
     message: "Selected area capture requires Browser visual detection",
+  })
+  .refine((m) => m.kind === "api" || m.json_paths.length === 0, {
+    message: "Selected JSON fields are available only for API / JSON monitors",
   })
   .refine((m) => m.kind === "browser" || m.browser_steps.length === 0, {
     message: "Browser steps require a browser monitor",

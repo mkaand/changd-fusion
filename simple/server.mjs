@@ -12,7 +12,7 @@ import { createMonitorDeletionJobs } from "./monitor-deletion-jobs.mjs";
 import { FusionEngine } from "./engine.mjs";
 import { queueChannelTest } from "./channel-tests.mjs";
 import { listDeliveries, retryDelivery } from "./deliveries.mjs";
-import { EgressPolicy } from "../server/dist/egress.js";
+import { EgressPolicy, safeFetch } from "../server/dist/egress.js";
 import { previewRegion, releaseRegionPreviewSession, closeRegionPreviewSessions } from "../server/dist/region-picker.js";
 import { previewJinaText } from "../server/dist/text-picker.js";
 import { capture } from "../server/dist/capture.js";
@@ -65,6 +65,7 @@ const replyError=(status,message)=>Object.assign(new Error(message),{status});
 const isUuid=x=>typeof x==="string"&&/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(x);
 const monitorDefaults={
   kind:"browser",text_enabled:true,visual_enabled:false,selector:"",selector_type:"css",
+  json_paths:[],json_array_order:"unordered",
   ignore_selectors:[],ignore_text:[],mask_selectors:[],normalize_whitespace:true,ignore_case:false,
   visual_threshold:"0.35",pixel_threshold:0.1,interval_seconds:300,enabled:true,paused:false,
   text_direction:"both",text_source:"direct",extraction_mode:"full_text",keyword:null,extraction_rule:null,
@@ -278,6 +279,16 @@ app.post(api+"/monitors/notification-channels/bulk",safe(async(req,res)=>{
   });
   res.status(204).end();
 }));
+// Preview uses the exact SSRF/DNS-rebinding-protected HTTP transport as
+// scheduled API captures. Never fetch untrusted URLs from the browser.
+app.post(api+"/json-preview",requireAccountSession,safe(async(req,res)=>{
+  const {url}=z.object({url:z.string().url().max(2048)}).strict().parse(req.body??{});
+  const fetched=await safeFetch(url,policy,12000,128000);
+  let value;
+  try { value=JSON.parse(fetched.body.toString("utf8")); }
+  catch { throw replyError(422,"The target did not return valid JSON"); }
+  res.json({json:value});
+}));
 app.get(api+"/jobs",(req,res)=>res.json(listMonitors(db,req.user.user_id).map(withChannels)));
 app.post(api+"/jobs",safe(async(req,res)=>{
   const input=monitorInput(req.body);
@@ -293,7 +304,10 @@ app.put(api+"/jobs/:id",safe(async(req,res)=>{
   await policy.target(input.url);
   const {channel_ids=[],...config}=input;
   const noReset=new Set(["name","interval_seconds","enabled","paused","notify_failures","failure_alert_mode","notify_attention","notification_enabled","muted_until","notification_cooldown_seconds","notification_mode","digest_window_seconds","visual_threshold","pixel_threshold","step_budget_ms","capture_timeout_ms","text_direction"]);
-  const changed=Object.entries(config).some(([key,val])=>!noReset.has(key)&&JSON.stringify(old[key])!==JSON.stringify(val));
+  // Legacy monitors have no JSON-selection fields. Treat their absent values
+  // as the new full-JSON defaults so a no-op edit preserves capture history.
+  const prior={...old,json_paths:old.json_paths??[],json_array_order:old.json_array_order??"unordered"};
+  const changed=Object.entries(config).some(([key,val])=>!noReset.has(key)&&JSON.stringify(prior[key])!==JSON.stringify(val));
   const m={...old,...config,monitor_state:changed?"waiting_baseline":old.monitor_state,baseline_id:changed?null:old.baseline_id,latest_capture_id:changed?null:old.latest_capture_id,next_run:new Date().toISOString()};
   transaction(db,()=>{
     saveMonitor(db,m,req.user.user_id,{replace:true});
@@ -590,7 +604,7 @@ app.get("/{*path}",(req,res)=>{
 app.use((error,req,res,_next)=>{
   const status=error instanceof ZodError?422:Number.isInteger(error.status)?error.status:500;
   if(status>=500)console.error(JSON.stringify({code:"simple_api_error",route:req.path,status}));
-  res.status(status).json({error:status>=500?"Internal server error":status===422&&!(req.path===api+"/text-preview"&&error instanceof HttpError)?"Invalid request":error.message??"Request rejected"});
+  res.status(status).json({error:status>=500?"Internal server error":status===422&&!(req.path===api+"/text-preview"&&error instanceof HttpError)&&req.path!==api+"/json-preview"?"Invalid request":error.message??"Request rejected"});
 });
 const server=app.listen(PORT,"0.0.0.0",()=>{
   console.log(JSON.stringify({status:"ready",port:PORT,database:"sqlite",users:userCount(db),mode:"single-container"}));
