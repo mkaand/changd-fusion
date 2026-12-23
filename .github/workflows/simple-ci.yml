@@ -11,6 +11,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 2
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '24'
@@ -35,6 +37,16 @@ jobs:
         run: node --test simple/db.test.mjs simple/browser-queue.test.mjs simple/monitor-deletion.test.mjs simple/monitor-deletion-jobs.test.mjs simple/json-fields.test.mjs
       - name: Immutable updater regression tests
         run: bash deploy/simple-updater.test.sh
+      - name: Verify real registry identity and targeted Docker cleanup
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Avoid a redundant image download for unrelated application changes.
+          if git diff --quiet HEAD^1 HEAD -- deploy/simple-updater.sh deploy/simple-updater.registry.test.sh .github/workflows/simple-ci.yml; then
+            echo "Updater unchanged; real registry integration not needed."
+          else
+            bash deploy/simple-updater.registry.test.sh
+          fi
       - name: Validate one-service Compose
         run: docker compose config --services | tee /tmp/simple-services && test "$(cat /tmp/simple-services)" = fusion
 
