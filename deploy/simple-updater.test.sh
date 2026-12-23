@@ -617,6 +617,10 @@ ok "classic config and containerd manifest/index identities are verified against
         case "$MODE" in
           absent|inventory-error) return 1 ;;
           tagged) jq -cn --arg ref "$3" --arg id "$NEW" '[{Id:$id,RepoTags:["project:tag"],RepoDigests:[$ref]}]' ;;
+          digest-tag|digest-tag-used) jq -cn --arg ref "$3" --arg id "$NEW" '[{Id:$id,RepoTags:[$ref],RepoDigests:[$ref]}]' ;;
+          digest-tag-mixed) jq -cn --arg ref "$3" --arg id "$NEW" '[{Id:$id,RepoTags:[$ref,"ghcr.io/mkaand/changd-fusion:master"],RepoDigests:[$ref]}]' ;;
+          foreign-digest-tag) jq -cn --arg ref "$3" --arg id "$NEW" '[{Id:$id,RepoTags:["foreign/repo@"+$id],RepoDigests:[$ref]}]' ;;
+          wrong-digest-tag) jq -cn --arg ref "$3" --arg id "$NEW" --arg old "$OLD" '[{Id:$id,RepoTags:["ghcr.io/mkaand/changd-fusion@"+$old],RepoDigests:[$ref]}]' ;;
           shared) jq -cn --arg ref "$3" --arg id "$NEW" '[{Id:$id,RepoTags:[],RepoDigests:[$ref,"foreign/repo@"+$id]}]' ;;
           *) jq -cn --arg ref "$3" --arg id "$NEW" '[{Id:$id,RepoTags:[],RepoDigests:[$ref]}]' ;;
         esac ;;
@@ -625,7 +629,7 @@ ok "classic config and containerd manifest/index identities are verified against
       "inspect unrelated-container")
         [[ "$MODE" != inspect-error ]] || return 1
         local id="$OLD"
-        [[ "$MODE" != used ]] || id="$NEW"
+        [[ "$MODE" != used && "$MODE" != digest-tag-used ]] || id="$NEW"
         jq -cn --arg id "$id" '[{Image:$id,Config:{Image:"unrelated:tag"}}]' ;;
       "image rm") printf '%s\n' "$3" >>"$REMOVED" ;;
       *) fail "unexpected docker call: $*" ;;
@@ -634,7 +638,11 @@ ok "classic config and containerd manifest/index identities are verified against
   remove_verified_release "$release"
   assert_eq "$(cat "$REMOVED")" "$IMAGE_REPOSITORY@$NEW"
   : >"$REMOVED"
-  for MODE in used tagged shared ps-error inspect-error inventory-error; do
+  MODE=digest-tag
+  remove_verified_release "$release"
+  assert_eq "$(cat "$REMOVED")" "$IMAGE_REPOSITORY@$NEW"
+  : >"$REMOVED"
+  for MODE in used digest-tag-used tagged digest-tag-mixed foreign-digest-tag wrong-digest-tag shared ps-error inspect-error inventory-error; do
     if remove_verified_release "$release"; then fail "unsafe-cleanup-$MODE"; fi
     [[ ! -s "$REMOVED" ]] || fail "unsafe-removal-$MODE"
   done
@@ -642,7 +650,7 @@ ok "classic config and containerd manifest/index identities are verified against
   remove_verified_release "$release"
   [[ ! -s "$REMOVED" ]] || fail absent-removal
 )
-ok "cleanup only removes an exact untagged unshared immutable reference and fails closed on inventory errors"
+ok "cleanup permits only the exact immutable reference (including containerd RepoTags) and protects mutable/foreign aliases and inventory errors"
 
 grep -q "if: github.event_name == 'push' && github.ref == 'refs/heads/master'" "$ROOT/.github/workflows/simple-ci.yml"
 grep -q 'needs: \[sqlite-and-code, container-build\]' "$ROOT/.github/workflows/simple-ci.yml"
