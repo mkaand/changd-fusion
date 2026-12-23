@@ -187,17 +187,34 @@ setup_orchestrator() {
   verify_contract() { :; }
   verify_target_contract() { :; }
   check_disk() { :; }
-  current_digest() { printf '%s\n' "$OLD"; }
+  candidate_presence() { printf "false\n"; }
+  FUSION_SINGLE_IMAGE_RETENTION=1
+  RUNNING="$TEST_DIR/running"
+  printf '%s\n' "$OLD" >"$RUNNING"
+  current_digest() { cat "$RUNNING"; }
   docker() { [[ "$1" == pull ]]; }
-  image_metadata() { jq -n --arg digest "$1" '{digest:$digest,revision:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",version:"0.4.2",schema:"1"}'; }
+  image_metadata() {
+    local version=0.4.2
+    [[ "$1" != "$OLD" ]] || version=0.4.1
+    jq -n --arg digest "$1" --arg version "$version" '{digest:$digest,revision:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",version:$version,schema:"1",image_id:$digest}'
+  }
+  registry_identity() { jq -cn --arg digest "$1" '{manifest_digest:$digest,config_digest:$digest}'; }
   trusted_master_sha() { printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n'; }
   sqlite_baseline() { printf '%s\n' "$BASELINE"; }
-  apply_digest() { printf '%s\n' "$1" >>"$MUTATIONS"; }
+  apply_digest() {
+    jq -e '.phase=="prepared"' "$(journal_path)" >/dev/null || fail apply-without-journal
+    printf '%s\n' "$1" >>"$MUTATIONS"
+    printf '%s\n' "$1" >"$RUNNING"
+  }
   wait_healthy() { :; }
-  cleanup_old_images() { fail automatic-image-cleanup; }
+  rollback_runtime_guard() { :; }
   CLEANED="$TEST_DIR/cleaned"
   : >"$CLEANED"
-  remove_unused_digest() { printf '%s\n' "$1" >>"$CLEANED"; }
+  remove_verified_release() {
+    [[ ! -e "$(journal_path)" ]] || fail cleanup-during-transaction
+    [[ "$(jq -r .digest <<<"$1")" != "$(current_digest)" ]] || fail active-cleanup
+    printf '%s\n' "$(jq -r .digest <<<"$1")" >>"$CLEANED"
+  }
   notify() { :; }
 }
 
@@ -208,7 +225,7 @@ setup_orchestrator() {
   [[ ! -s "$MUTATIONS" ]] || fail no-op-mutated
   assert_eq "$(jq -r .healthy_digest "$STATE_FILE")" "$OLD"
 )
-ok "same digest is a silent no-op"
+ok "legacy state is verified and upgraded without container mutation on no-update"
 
 (
   setup_orchestrator
@@ -240,6 +257,9 @@ ok "manual bootstrap records a matching immutable image and SQLite schema withou
   assert_eq "$(cat "$MUTATIONS")" "$NEW"
   assert_eq "$(jq -r .healthy_digest "$STATE_FILE")" "$NEW"
   assert_eq "$(jq -r .previous_digest "$STATE_FILE")" "$OLD"
+  assert_eq "$(cat "$CLEANED")" "$OLD"
+  jq -e --arg old "$OLD" --arg new "$NEW" '.history[$old].accepted and .history[$new].accepted and .pending_cleanup == [] and .last_transaction.outcome == "committed"' "$STATE_FILE" >/dev/null
+  [[ ! -e "$(journal_path)" ]] || fail residual-journal
 )
 ok "successful update records immutable current and previous digests"
 
@@ -269,7 +289,7 @@ ok "recovery_required blocks every automatic deployment before discovery"
   setup_orchestrator
   jq '.recovery_required=true' "$STATE_FILE" >"$STATE_FILE.next"
   mv "$STATE_FILE.next" "$STATE_FILE"
-  image_metadata() { jq -n --arg digest "$1" '{digest:$digest,revision:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",version:"0.4.1",schema:"1"}'; }
+  image_metadata() { jq -n --arg digest "$1" '{digest:$digest,revision:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",version:"0.4.1",schema:"1",image_id:$digest}'; }
   recover_state
   jq -e --arg digest "$OLD" '.healthy_digest==$digest and (.recovery_required != true) and .recovered_at' "$STATE_FILE" >/dev/null
 )
@@ -278,7 +298,11 @@ ok "manual recover-state validates runtime, image, health and SQLite before unlo
 (
   setup_orchestrator
   discover_digest() { printf '%s\n' "$NEW"; }
-  image_metadata() { jq -n --arg digest "$1" '{digest:$digest,revision:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",version:"0.4.2",schema:"2"}'; }
+  image_metadata() {
+    local schema=2 version=0.4.2
+    if [[ "$1" == "$OLD" ]]; then schema=1; version=0.4.1; fi
+    jq -n --arg digest "$1" --arg schema "$schema" --arg version "$version" '{digest:$digest,revision:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",version:$version,schema:$schema,image_id:$digest}'
+  }
   if run_update; then fail schema-change-returned-success; fi
   [[ ! -s "$MUTATIONS" ]] || fail schema-change-mutated
   assert_eq "$(cat "$CLEANED")" "$NEW"
@@ -288,7 +312,7 @@ ok "SQLite schema mismatch blocks before mutation and removes the unused pull"
 (
   setup_orchestrator
   discover_digest() { printf '%s\n' "$NEW"; }
-  verify_target_contract() { return 1; }
+  verify_target_contract() { [[ "$1" == "$OLD" ]]; }
   if run_update; then fail target-contract-drift-returned-success; fi
   [[ ! -s "$MUTATIONS" ]] || fail target-contract-drift-mutated
   assert_eq "$(cat "$CLEANED")" "$NEW"
@@ -308,7 +332,7 @@ ok "deployment acceptance ignores record counts while preserving integrity and s
   CAPTURE="$(mktemp)"
   compose() { printf '%s\n' "$*" >"$CAPTURE"; }
   apply_digest "$NEW"
-  assert_eq "$(cat "$CAPTURE")" "up -d --no-build --no-deps fusion"
+  assert_eq "$(cat "$CAPTURE")" "up -d --no-build --no-deps --pull never fusion"
   if apply_digest latest; then fail mutable-tag-accepted; fi
 )
 ok "deployment is digest-only, no-build and fusion-service scoped"
@@ -363,65 +387,262 @@ ok "both Simple Compose entrypoints resolve the standardized Docker identities"
 ok "updater configuration requires the standardized Compose project"
 
 (
-  REMOVED="$(mktemp)"
-  USED="sha256:$(printf '4%.0s' {1..64})"
-  UNUSED="sha256:$(printf '5%.0s' {1..64})"
-  docker() {
-    if [[ "$*" == "image ls $IMAGE_REPOSITORY --digests --no-trunc --format {{.Digest}} {{.ID}}" ]]; then
-      printf '%s id-used\n%s id-unused\n' "$USED" "$UNUSED"
-    elif [[ "$*" == "ps -aq" ]]; then
-      printf 'unrelated-container\n'
-    elif [[ "$*" == "inspect --format {{.Image}} unrelated-container" ]]; then
-      printf 'id-used\n'
-    elif [[ "$1 $2" == "image rm" ]]; then
-      printf '%s\n' "$3" >>"$REMOVED"
-    else
-      fail "unexpected docker call: $*"
-    fi
-  }
-  cleanup_old_images "$NEW" "$OLD"
-  assert_eq "$(cat "$REMOVED")" "$IMAGE_REPOSITORY@$UNUSED"
+  setup_orchestrator
+  discover_digest() { printf '%s\n' "$NEW"; }
+  remove_verified_release() { return 1; }
+  run_update
+  jq -e --arg old "$OLD" '.pending_cleanup==[$old] and .last_transaction.outcome=="committed"' "$STATE_FILE" >/dev/null
+  [[ ! -e "$(journal_path)" ]] || fail journal-not-cleared
+  assert_eq "$(cat "$MUTATIONS")" "$NEW"
+  discover_digest() { printf '%s\n' "$NEW"; }
+  remove_verified_release() { printf '%s\n' "$(jq -r .digest <<<"$1")" >>"$CLEANED"; }
+  run_update
+  assert_eq "$(cat "$CLEANED")" "$OLD"
+  jq -e '.pending_cleanup==[]' "$STATE_FILE" >/dev/null
 )
-ok "cleanup preserves images used by unrelated containers"
+ok "cleanup failure never rolls back a healthy deployment and is retried on NO_UPDATE"
+
+(
+  setup_orchestrator
+  FUSION_SINGLE_IMAGE_RETENTION=0
+  discover_digest() { printf '%s\n' "$NEW"; }
+  run_update
+  [[ ! -s "$CLEANED" ]] || fail cleanup-without-activation
+  jq -e --arg old "$OLD" '.pending_cleanup==[$old]' "$STATE_FILE" >/dev/null
+)
+ok "retention deletion requires explicit host opt-in"
+
+(
+  setup_orchestrator
+  load_live_state
+  start_transaction "$NEW" update "$LIVE" "$BEFORE"
+  # Interrupted before Compose; no deployment or quarantine.
+  load_state
+  recover_transaction
+  jq -e --arg old "$OLD" --arg new "$NEW" '.healthy_digest==$old and .failed_digests==[] and .pending_cleanup==[$new] and .last_transaction.outcome=="aborted"' "$STATE_FILE" >/dev/null
+  [[ ! -s "$MUTATIONS" && ! -e "$(journal_path)" ]] || fail pulling-recovery-mutated
+)
+ok "crash during verified pull preserves active and durably queues candidate"
+
+prepare_fixture() {
+  load_live_state
+  start_transaction "$NEW" update "$LIVE" "$BEFORE"
+  JOURNAL="$(jq -c --argjson candidate "$(verified_release "$NEW")" '.phase="prepared" | .candidate=$candidate' <<<"$JOURNAL")"
+  write_journal "$JOURNAL"
+}
+
+(
+  setup_orchestrator
+  prepare_fixture
+  apply_digest "$NEW"
+  load_state
+  recover_transaction
+  assert_eq "$(paste -sd, "$MUTATIONS")" "$NEW,$OLD"
+  jq -e --arg old "$OLD" --arg new "$NEW" '.healthy_digest==$old and .failed_digests==[$new] and .pending_cleanup==[$new]' "$STATE_FILE" >/dev/null
+  [[ ! -e "$(journal_path)" ]] || fail recovery-journal-remains
+)
+ok "crash after Compose switch rolls back using the recorded local immutable release"
+
+(
+  setup_orchestrator
+  prepare_fixture
+  apply_digest "$NEW"
+  clear_journal() { return 1; }
+  if finish_transaction committed "$(verified_release "$NEW")" "$BASELINE" "$(verified_release "$NEW")"; then fail journal-clear-failure-ignored; fi
+  clear_journal() { rm -f "$(journal_path)"; }
+  load_state
+  recover_transaction
+  assert_eq "$(cat "$MUTATIONS")" "$NEW"
+  jq -e --arg new "$NEW" '.healthy_digest==$new and .last_transaction.outcome=="committed"' "$STATE_FILE" >/dev/null
+  [[ ! -e "$(journal_path)" ]] || fail committed-journal-remains
+)
+ok "crash after durable state commit never rolls back the committed release"
+
+(
+  setup_orchestrator
+  prepare_fixture
+  apply_digest "$NEW"
+  wait_healthy() { return 1; }
+  if recover_transaction; then fail rollback-failure-accepted; fi
+  jq -e '.blocked==true' "$(journal_path)" >/dev/null
+  [[ ! -s "$CLEANED" ]] || fail cleanup-after-rollback-failure
+  count="$(wc -l <"$MUTATIONS")"
+  if recover_transaction; then fail blocked-recovery-accepted; fi
+  assert_eq "$(wc -l <"$MUTATIONS")" "$count"
+  wait_healthy() { :; }
+  recover_transaction manual
+  [[ ! -e "$(journal_path)" ]] || fail manual-recovery-not-cleared
+)
+ok "failed rollback preserves both images and blocks automatic retry until manual recovery"
+
+(
+  setup_orchestrator
+  prepare_fixture
+  printf 'invalid' >"$(journal_path)"
+  if load_live_state; then fail corrupt-journal-accepted; fi
+  [[ ! -s "$MUTATIONS" && ! -s "$CLEANED" ]] || fail corrupt-journal-mutated
+)
+ok "corrupt journal fails closed"
+
+(
+  setup_orchestrator
+  discover_digest() { printf '%s\n' "$NEW"; }
+  run_update
+  run_historical_rollback "$OLD"
+  assert_eq "$(paste -sd, "$MUTATIONS")" "$NEW,$OLD"
+  jq -e --arg old "$OLD" --arg new "$NEW" '.healthy_digest==$old and .history[$new].accepted and .history[$old].accepted and .pending_cleanup==[]' "$STATE_FILE" >/dev/null
+  if run_historical_rollback "$BAD"; then fail unknown-rollback-accepted; fi
+)
+ok "explicit historical rollback reuses immutable saved identity and rejects unknown releases"
+
+(
+  setup_orchestrator
+  load_live_state
+  queue_legacy "$BAD"
+  [[ ! -s "$CLEANED" ]] || fail queue-legacy-deleted
+  jq -e --arg bad "$BAD" '.pending_cleanup==[$bad] and .history[$bad].accepted==false' "$STATE_FILE" >/dev/null
+  if queue_legacy "$OLD"; then fail active-legacy-queued; fi
+)
+ok "legacy references are only queued by explicit immutable digest; active is protected"
+
+(
+  setup_orchestrator
+  jq --arg previous "$BAD" '.previous_digest=$previous' "$STATE_FILE" >"$STATE_FILE.next"
+  mv "$STATE_FILE.next" "$STATE_FILE"
+  discover_digest() { printf '%s\n' "$OLD"; }
+  run_update
+  jq -e --arg bad "$BAD" '.history[$bad].accepted and (.pending_cleanup // [])==[]' "$STATE_FILE" >/dev/null
+  [[ ! -s "$CLEANED" ]] || fail legacy-cleanup-without-consent
+)
+ok "legacy rollback metadata is imported without queuing the old image for deletion"
+
+(
+  setup_orchestrator
+  candidate_presence() { printf "true\n"; }
+  discover_digest() { printf '%s\n' "$NEW"; }
+  wait_healthy() { [[ "$1" == "$OLD" ]]; }
+  if run_update; then fail failed-candidate-accepted; fi
+  [[ ! -s "$CLEANED" ]] || fail preexisting-candidate-cleaned
+  jq -e --arg new "$NEW" '.failed_digests==[$new] and .pending_cleanup==[]' "$STATE_FILE" >/dev/null
+)
+ok "a preexisting legacy candidate is not automatically removed after rollback"
+
+(
+  setup_orchestrator
+  load_live_state
+  start_transaction "$NEW" update "$LIVE" "$BEFORE"
+  registry_identity() { return 1; }
+  recover_transaction
+  jq -e --arg new "$NEW" '.history[$new]==null and .pending_cleanup==[]' "$STATE_FILE" >/dev/null
+  [[ ! -s "$CLEANED" ]] || fail unverified-candidate-deleted
+)
+ok "unverified interrupted pulls are preserved and reported"
+
+(
+  setup_orchestrator
+  discover_digest() { printf '%s\n' "$NEW"; }
+  load_live_state
+  write_journal() { return 1; }
+  if run_update; then fail failed-journal-write-accepted; fi
+  [[ ! -s "$MUTATIONS" && ! -s "$CLEANED" ]] || fail mutated-without-durable-journal
+)
+ok "journal write failure blocks container mutation"
+
+(
+  setup_orchestrator
+  prepare_fixture
+  apply_digest "$NEW"
+  write_state() { return 1; }
+  if finish_transaction committed "$(verified_release "$NEW")" "$BASELINE" "$(verified_release "$NEW")"; then fail failed-state-write-accepted; fi
+  [[ -f "$(journal_path)" && ! -s "$CLEANED" ]] || fail state-failure-lost-protection
+)
+ok "state write failure leaves the journal and both images intact"
+
+(
+  fixture="$(mktemp -d)"
+  CONFIG="sha256:$(printf 'c%.0s' {1..64})"
+  jq -cn --arg config "$CONFIG" '{schemaVersion:2,mediaType:"application/vnd.oci.image.manifest.v1+json",config:{digest:$config}}' >"$fixture/child"
+  CHILD="sha256:$(sha256sum "$fixture/child" | awk '{print $1}')"
+  jq -cn --arg child "$CHILD" --arg attestation "$BAD" '{schemaVersion:2,mediaType:"application/vnd.oci.image.index.v1+json",manifests:[{platform:{os:"linux",architecture:"amd64"},digest:$child},{platform:{os:"unknown",architecture:"unknown"},digest:$attestation}]}' >"$fixture/index"
+  INDEX="sha256:$(sha256sum "$fixture/index" | awk '{print $1}')"
+  curl() {
+    local out="" url=""
+    while (( $# )); do
+      case "$1" in
+        -o) out="$2"; shift ;;
+        https://*) url="$1" ;;
+      esac
+      shift
+    done
+    if [[ "$url" == "$REGISTRY_TOKEN_URL" ]]; then printf '{"token":"fixture"}'; return; fi
+    case "${url##*/}" in
+      "$INDEX") cp "$fixture/index" "$out" ;;
+      "$CHILD") cp "$fixture/child" "$out" ;;
+      *) return 1 ;;
+    esac
+  }
+  result="$(registry_identity "$INDEX")"
+  assert_eq "$(jq -r .config_digest <<<"$result")" "$CONFIG"
+  assert_eq "$(jq -r .manifest_digest <<<"$result")" "$CHILD"
+  printf 'tampered' >>"$fixture/child"
+  if registry_identity "$INDEX"; then fail tampered-manifest-accepted; fi
+)
+ok "registry identity hashes the index and platform manifest bytes and rejects tampering"
+
+(
+  ID="sha256:$(printf '4%.0s' {1..64})"
+  MANIFEST="sha256:$(printf '5%.0s' {1..64})"
+  image_metadata() {
+    jq -cn --arg digest "$1" --arg id "$IMAGE_ID" '{digest:$digest,revision:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",version:"0.4.2",schema:"1",image_id:$id}'
+  }
+  registry_identity() { jq -cn --arg config "$ID" --arg manifest "$MANIFEST" '{config_digest:$config,manifest_digest:$manifest}'; }
+  for IMAGE_ID in "$ID" "$MANIFEST" "$NEW"; do
+    result="$(verified_release "$NEW")"
+    assert_eq "$(jq -r .config_digest <<<"$result")" "$ID"
+  done
+  IMAGE_ID="$BAD"
+  if verified_release "$NEW"; then fail unrelated-image-id-accepted; fi
+)
+ok "classic config and containerd manifest/index identities are verified against the immutable registry chain"
 
 (
   REMOVED="$(mktemp)"
+  release="$(jq -cn --arg digest "$NEW" '{digest:$digest,revision:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",version:"0.4.2",schema:"1",manifest_digest:$digest,config_digest:$digest}')"
+  verified_release() { printf '%s\n' "$release"; }
+  MODE=unused
   docker() {
-    if [[ "$*" == "image inspect --format {{.Id}} $IMAGE_REPOSITORY@$NEW" ]]; then
-      printf 'id-candidate\n'
-    elif [[ "$*" == "ps -aq" ]]; then
-      printf 'unrelated-container\n'
-    elif [[ "$*" == "inspect --format {{.Image}} unrelated-container" ]]; then
-      printf 'id-unrelated\n'
-    elif [[ "$1 $2" == "image rm" ]]; then
-      printf '%s\n' "$3" >>"$REMOVED"
-    else
-      fail "unexpected docker call: $*"
-    fi
+    case "$1 $2" in
+      "image inspect")
+        [[ "$3" == "$IMAGE_REPOSITORY@$NEW" ]] || return 1
+        case "$MODE" in
+          absent|inventory-error) return 1 ;;
+          tagged) jq -cn --arg ref "$3" --arg id "$NEW" '[{Id:$id,RepoTags:["project:tag"],RepoDigests:[$ref]}]' ;;
+          shared) jq -cn --arg ref "$3" --arg id "$NEW" '[{Id:$id,RepoTags:[],RepoDigests:[$ref,"foreign/repo@"+$id]}]' ;;
+          *) jq -cn --arg ref "$3" --arg id "$NEW" '[{Id:$id,RepoTags:[],RepoDigests:[$ref]}]' ;;
+        esac ;;
+      "image ls") [[ "$MODE" != inventory-error ]] ;;
+      "ps -aq") [[ "$MODE" != ps-error ]] || return 1; printf 'unrelated-container\n' ;;
+      "inspect unrelated-container")
+        [[ "$MODE" != inspect-error ]] || return 1
+        local id="$OLD"
+        [[ "$MODE" != used ]] || id="$NEW"
+        jq -cn --arg id "$id" '[{Image:$id,Config:{Image:"unrelated:tag"}}]' ;;
+      "image rm") printf '%s\n' "$3" >>"$REMOVED" ;;
+      *) fail "unexpected docker call: $*" ;;
+    esac
   }
-  remove_unused_digest "$NEW" "$OLD" "$BAD"
+  remove_verified_release "$release"
   assert_eq "$(cat "$REMOVED")" "$IMAGE_REPOSITORY@$NEW"
   : >"$REMOVED"
-  docker() {
-    if [[ "$*" == "image inspect --format {{.Id}} $IMAGE_REPOSITORY@$NEW" ]]; then
-      printf 'id-candidate\n'
-    elif [[ "$*" == "ps -aq" ]]; then
-      printf 'candidate-container\n'
-    elif [[ "$*" == "inspect --format {{.Image}} candidate-container" ]]; then
-      printf 'id-candidate\n'
-    elif [[ "$1 $2" == "image rm" ]]; then
-      fail running-candidate-removed
-    else
-      fail "unexpected docker call: $*"
-    fi
-  }
-  remove_unused_digest "$NEW" "$OLD" "$BAD"
-  [[ ! -s "$REMOVED" ]] || fail running-candidate-removed
-  docker() { fail protected-digest-inspected; }
-  remove_unused_digest "$OLD" "$OLD" "$BAD"
-  remove_unused_digest "$BAD" "$OLD" "$BAD"
+  for MODE in used tagged shared ps-error inspect-error inventory-error; do
+    if remove_verified_release "$release"; then fail "unsafe-cleanup-$MODE"; fi
+    [[ ! -s "$REMOVED" ]] || fail "unsafe-removal-$MODE"
+  done
+  MODE=absent
+  remove_verified_release "$release"
+  [[ ! -s "$REMOVED" ]] || fail absent-removal
 )
-ok "failed candidate cleanup is exact and preserves protected/running images"
+ok "cleanup only removes an exact untagged unshared immutable reference and fails closed on inventory errors"
 
 grep -q "if: github.event_name == 'push' && github.ref == 'refs/heads/master'" "$ROOT/.github/workflows/simple-ci.yml"
 grep -q 'needs: \[sqlite-and-code, container-build\]' "$ROOT/.github/workflows/simple-ci.yml"
