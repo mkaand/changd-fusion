@@ -595,7 +595,7 @@ validate_live() {
 }
 
 # Return success only when a queued immutable reference is absent or removed.
-# Preserve aliases, tagged images, foreign ownership, failed inventory, all
+# Preserve mutable tags, other aliases, foreign ownership, failed inventory, all
 # running/stopped container references and any ambiguity. No force or prune.
 remove_verified_release() {
   local saved="$1" digest ref inventory actual inspected ids id container identity
@@ -608,8 +608,10 @@ remove_verified_release() {
   fi
   actual="$(verified_release "$digest")" || return
   same_release "$actual" "$saved" || return
+  # Containerd can report the same immutable repo@digest in RepoTags as
+  # well as RepoDigests. That is not a mutable tag or a second reference.
   jq -e --arg ref "$ref" '
-    length == 1 and (.[0].RepoTags // [] | length == 0) and
+    length == 1 and (.[0].RepoTags | if . == null then [] else . end | type == "array" and all(.[]; . == $ref)) and
     (.[0].RepoDigests == [$ref])
   ' <<<"$inspected" >/dev/null || return
   identity="$(jq -er '.[0].Id' <<<"$inspected")" || return
@@ -628,7 +630,7 @@ remove_verified_release() {
   # Recheck identity and aliases after inventory to narrow the race window;
   # Docker non-forced deletion is the final in-use guard.
   actual="$(docker image inspect "$ref")" || return
-  jq -e --arg ref "$ref" --arg id "$identity" 'length == 1 and .[0].Id == $id and (.[0].RepoTags // [] | length == 0) and .[0].RepoDigests == [$ref]' <<<"$actual" >/dev/null || return
+  jq -e --arg ref "$ref" --arg id "$identity" 'length == 1 and .[0].Id == $id and (.[0].RepoTags | if . == null then [] else . end | type == "array" and all(.[]; . == $ref)) and .[0].RepoDigests == [$ref]' <<<"$actual" >/dev/null || return
   docker image rm "$ref" >/dev/null
 }
 
