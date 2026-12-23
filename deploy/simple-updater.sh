@@ -19,7 +19,7 @@ die() { log "BLOCKED: $*"; return 1; }
 
 require_commands() {
   local command
-  for command in docker curl jq flock df sort mktemp; do
+  for command in docker curl jq flock df sort mktemp sha256sum sync; do
     command -v "$command" >/dev/null || die "missing_command:$command" || return
   done
   docker compose version >/dev/null 2>&1 || die "docker_compose_v2_unavailable"
@@ -41,6 +41,8 @@ validate_config() {
   (( health_port <= 65535 )) || die "invalid_health_port" || return
   FUSION_MIN_FREE_MB="${FUSION_MIN_FREE_MB:-2048}"
   [[ "$FUSION_MIN_FREE_MB" =~ ^[1-9][0-9]*$ ]] || die "invalid_minimum_disk_space" || return
+  FUSION_SINGLE_IMAGE_RETENTION="${FUSION_SINGLE_IMAGE_RETENTION:-0}"
+  [[ "$FUSION_SINGLE_IMAGE_RETENTION" =~ ^[01]$ ]] || die "invalid_retention_setting" || return
   IFS=: read -r -a COMPOSE_FILES <<<"$FUSION_COMPOSE_FILES"
   (( ${#COMPOSE_FILES[@]} >= 2 )) || die "base_and_ghcr_compose_files_required" || return
   local file
@@ -59,13 +61,14 @@ compose() {
 atomic_write() {
   local destination="$1" mode="${2:-600}" directory temporary
   directory="$(dirname "$destination")"
-  mkdir -p -m 700 "$directory"
-  temporary="$(mktemp "$directory/.tmp.XXXXXX")"
-  cat >"$temporary"
-  chmod "$mode" "$temporary"
-  sync -f "$temporary" 2>/dev/null || sync "$temporary"
-  mv -f "$temporary" "$destination"
-  sync -d "$directory" 2>/dev/null || true
+  mkdir -p -m 700 "$directory" || return
+  temporary="$(mktemp "$directory/.tmp.XXXXXX")" || return
+  if ! cat >"$temporary" || ! chmod "$mode" "$temporary" || ! sync -f "$temporary" || ! mv -f "$temporary" "$destination"; then
+    rm -f "$temporary"
+    return 1
+  fi
+  # A rename alone does not guarantee persistence after power loss.
+  sync -f "$directory"
 }
 
 container_id() {
@@ -273,7 +276,7 @@ current_digest() {
   id="$(container_id)" || return
   image_id="$(docker inspect --format '{{.Image}}' "$id")" || return
   docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$image_id" \
-    | sed -n "s#^${IMAGE_REPOSITORY}@##p" | sort -u
+    | awk -v prefix="$IMAGE_REPOSITORY@" 'index($0,prefix)==1 {print substr($0,length(prefix)+1)}' | sort -u
 }
 
 image_metadata() {
@@ -289,7 +292,7 @@ image_metadata() {
       ($i.Config.Labels["org.opencontainers.image.version"] | test("^[0-9]+\\.[0-9]+\\.[0-9]+$")) and
       ($i.Config.Labels["io.changd-fusion.sqlite-schema"] | test("^[0-9]+$"))
     ) then
-      {digest:$digest,revision:$i.Config.Labels["org.opencontainers.image.revision"],version:$i.Config.Labels["org.opencontainers.image.version"],schema:$i.Config.Labels["io.changd-fusion.sqlite-schema"]}
+      {digest:$digest,revision:$i.Config.Labels["org.opencontainers.image.revision"],version:$i.Config.Labels["org.opencontainers.image.version"],schema:$i.Config.Labels["io.changd-fusion.sqlite-schema"],image_id:$i.Id}
     else error("invalid_image_metadata") end
   '
 }
@@ -343,15 +346,28 @@ trusted_master_sha() {
 }
 
 check_disk() {
-  local available
-  available="$(df -Pk "$FUSION_PROJECT_DIR" | awk 'NR==2 {print int($4/1024)}')"
-  (( available >= FUSION_MIN_FREE_MB )) || die "insufficient_disk_space"
+  local available root path driver store_paths=()
+  root="$(docker info --format '{{.DockerRootDir}}')" || return
+  [[ "$root" == /* && -d "$root" ]] || die "docker_root_unavailable" || return
+  driver="$(docker info --format '{{json .DriverStatus}}')" || return
+  jq -e 'type == "array" or . == null' <<<"$driver" >/dev/null || return
+  store_paths=("$FUSION_PROJECT_DIR" "$root")
+  if jq -e 'any(.[]?; .[0] == "driver-type" and .[1] == "io.containerd.snapshotter.v1")' <<<"$driver" >/dev/null; then
+    path="${FUSION_CONTAINERD_STORE_DIR:-/var/lib/containerd}"
+    [[ "$path" == /* && -d "$path" ]] || die "containerd_store_directory_unavailable" || return
+    store_paths+=("$path")
+  fi
+  for path in "${store_paths[@]}"; do
+    available="$(df -Pk "$path" | awk 'NR==2 {print int($4/1024)}')" || return
+    [[ "$available" =~ ^[0-9]+$ ]] || die "disk_space_unknown" || return
+    (( available >= FUSION_MIN_FREE_MB )) || die "insufficient_disk_space" || return
+  done
 }
 
 load_state() {
   STATE_FILE="$FUSION_STATE_DIR/state.json"
   [[ -f "$STATE_FILE" ]] || die "bootstrap_required" || return
-  STATE="$(jq -ce '
+  STATE="$(jq -ce "$RELEASE_FILTER"'
     if (
       .format == 1 and (.healthy_digest | test("^sha256:[0-9a-f]{64}$")) and
       (.version | test("^[0-9]+\\.[0-9]+\\.[0-9]+$")) and
@@ -360,7 +376,12 @@ load_state() {
       (.previous_digest == null or (.previous_digest | test("^sha256:[0-9a-f]{64}$"))) and
       (.baseline | type == "object") and .baseline.integrity == "ok" and
       (.baseline.schema | test("^[0-9]+$")) and
-      ((.recovery_required // false) | type == "boolean")
+      ((.recovery_required // false) | type == "boolean") and
+      (if has("history") then .history else {} end | type == "object" and all(to_entries[]; (.value | release) and .key == .value.digest and (.value.accepted | type == "boolean"))) and
+      (if has("pending_cleanup") then .pending_cleanup else [] end | type == "array" and all(.[]; digest) and length == (unique | length)) and
+      (. as $state | all((.pending_cleanup // [])[]; $state.history[.] != null and . != $state.healthy_digest)) and
+      (if has("legacy_digests") then .legacy_digests else [] end | type == "array" and all(.[]; digest) and length == (unique | length)) and
+      ((.last_transaction // null) == null or (.last_transaction | type == "object" and (.id | test("^[a-zA-Z0-9]{12}$")) and (.outcome | IN("committed","rolled_back","aborted"))))
     ) then . else error("invalid_updater_state") end
   ' "$STATE_FILE")" || die "invalid_updater_state"
 }
@@ -386,7 +407,7 @@ bootstrap_state() {
   STATE_FILE="$FUSION_STATE_DIR/state.json"
   state="$(jq -n --arg digest "$digest" --arg version "$(jq -r .version <<<"$metadata")" --argjson baseline "$baseline" \
     '{format:1,healthy_digest:$digest,previous_digest:null,version:$version,failed_digests:[],baseline:$baseline,updated_at:(now|todateiso8601)}')"
-  write_state "$state"
+  write_state "$state" || return
   log "Initial immutable deployment state recorded; the timer remains disabled."
 }
 
@@ -410,14 +431,19 @@ recover_state() {
       .version=$version | .baseline=$sqlite | del(.recovery_required) |
       .recovered_at=(now|todateiso8601) | .updated_at=(now|todateiso8601)
     ' <<<"$STATE")"
-  write_state "$state"
+  # Preserve existing history, but revalidate any recovered active image
+  # before accepting it into retention metadata.
+  metadata="$(verified_release "$digest")" || return
+  state="$(remember_release "$state" "$metadata" true)" || return
+  state="$(jq -c '.healthy_digest as $active | .pending_cleanup = ((.pending_cleanup // []) | map(select(. != $active)))' <<<"$state")" || return
+  write_state "$state" || return
   log "Recovery state validated and cleared; review before restarting the timer."
 }
 
 apply_digest() {
   local digest="$1"
   [[ "$digest" =~ $DIGEST_PATTERN ]] || die "invalid_apply_digest" || return
-  FUSION_IMAGE_REF="$IMAGE_REPOSITORY@$digest" compose up -d --no-build --no-deps fusion
+  FUSION_IMAGE_REF="$IMAGE_REPOSITORY@$digest" compose up -d --no-build --no-deps --pull never fusion
 }
 
 notify() {
@@ -440,127 +466,507 @@ EOF
   (( result == 0 )) || log "Telegram notification delivery failed"
 }
 
-cleanup_old_images() {
-  local keep_current="$1" keep_previous="$2" digest image_id used
-  while read -r digest image_id; do
-    [[ "$digest" =~ $DIGEST_PATTERN ]] || continue
-    [[ "$digest" == "$keep_current" || "$digest" == "$keep_previous" ]] && continue
-    used=0
-    while read -r container; do
-      [[ -z "$container" ]] && continue
-      [[ "$(docker inspect --format '{{.Image}}' "$container")" == "$image_id" ]] && used=1
-    done < <(docker ps -aq)
-    (( used == 1 )) && continue
-    docker image rm "$IMAGE_REPOSITORY@$digest" >/dev/null || log "Old image cleanup skipped for $digest"
-  done < <(docker image ls "$IMAGE_REPOSITORY" --digests --no-trunc --format '{{.Digest}} {{.ID}}')
+# Durable state is backward-compatible with format 1. Only releases verified
+# against an immutable registry manifest enter history or the cleanup queue.
+readonly RELEASE_FILTER='
+  def digest: type == "string" and test("^sha256:[0-9a-f]{64}$");
+  def release: type == "object" and (.digest | digest) and
+    (.manifest_digest | digest) and (.config_digest | digest) and
+    (.revision | type == "string" and test("^[0-9a-f]{40}$")) and
+    (.version | type == "string" and test("^[0-9]+\\.[0-9]+\\.[0-9]+$")) and
+    (.schema | type == "string" and test("^[0-9]+$"));
+'
+
+# Resolve and hash the actual immutable OCI/Docker manifest bytes. An index
+# must contain exactly one linux/amd64 image; attestation descriptors are ignored.
+fetch_manifest() {
+  local digest="$1" token="$2" file actual
+  [[ "$digest" =~ $DIGEST_PATTERN ]] || return 1
+  file="$(mktemp)" || return
+  if ! curl --fail --silent --show-error --max-time 30 --max-redirs 0 \
+      -H "Authorization: Bearer $token" \
+      -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json' \
+      -o "$file" "${REGISTRY_MANIFEST_URL%/master}/$digest"; then
+    rm -f "$file"; return 1
+  fi
+  actual="$(sha256sum "$file")" || { rm -f "$file"; return 1; }
+  if [[ "sha256:${actual%% *}" != "$digest" ]]; then rm -f "$file"; return 1; fi
+  jq -ce . "$file" || { rm -f "$file"; return 1; }
+  rm -f "$file"
 }
 
-remove_unused_digest() {
-  local digest="$1" protect_current="$2" protect_rollback="$3" image_id container
-  [[ "$digest" =~ $DIGEST_PATTERN ]] || return 1
-  [[ "$digest" == "$protect_current" || "$digest" == "$protect_rollback" ]] && return 0
-  image_id="$(docker image inspect --format '{{.Id}}' "$IMAGE_REPOSITORY@$digest" 2>/dev/null || true)"
-  [[ -n "$image_id" ]] || return 0
-  while read -r container; do
-    [[ -z "$container" ]] && continue
-    if [[ "$(docker inspect --format '{{.Image}}' "$container")" == "$image_id" ]]; then return 0; fi
-  done < <(docker ps -aq)
-  docker image rm "$IMAGE_REPOSITORY@$digest" >/dev/null \
-    || log "Failed candidate image cleanup skipped for $digest"
+registry_identity() {
+  local digest="$1" token manifest child config
+  token="$(curl --fail --silent --show-error --max-time 20 "$REGISTRY_TOKEN_URL" | jq -er '.token')" || return
+  manifest="$(fetch_manifest "$digest" "$token")" || return
+  child="$digest"
+  case "$(jq -r .mediaType <<<"$manifest")" in
+    application/vnd.oci.image.index.v1+json|application/vnd.docker.distribution.manifest.list.v2+json)
+      child="$(jq -er 'select(.schemaVersion == 2) | [.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64" and (.platform.variant // "") == "")] | if length == 1 then .[0].digest else error("ambiguous_platform") end' <<<"$manifest")" || return
+      manifest="$(fetch_manifest "$child" "$token")" || return ;;
+  esac
+  config="$(jq -er '
+    select(.schemaVersion == 2 and (.mediaType | IN("application/vnd.oci.image.manifest.v1+json","application/vnd.docker.distribution.manifest.v2+json"))) |
+    .config.digest | select(test("^sha256:[0-9a-f]{64}$"))
+  ' <<<"$manifest")" || return
+  [[ "$child" =~ $DIGEST_PATTERN ]] || return 1
+  jq -cn --arg manifest "$child" --arg config "$config" '{manifest_digest:$manifest,config_digest:$config}'
+}
+
+verified_release() {
+  local digest="$1" metadata identity result
+  metadata="$(image_metadata "$digest")" || return
+  identity="$(registry_identity "$digest")" || return
+  # Classic stores identify an image by OCI config; containerd-backed stores
+  # can expose its manifest/index identity instead. Accept only the verified
+  # registry chain, never infer config identity from a listing or tag.
+  result="$(jq -ce --argjson identity "$identity" '
+    . as $m | select(.image_id | IN($m.digest,$identity.manifest_digest,$identity.config_digest)) |
+    del(.image_id) + $identity
+  ' <<<"$metadata")" || return
+  jq -ce "$RELEASE_FILTER"'select(release)' <<<"$result"
+}
+
+local_release_matches() {
+  local release="$1" metadata
+  metadata="$(image_metadata "$(jq -er .digest <<<"$release")")" || return
+  jq -e --argjson saved "$release" '
+    . as $m | (.image_id | IN($saved.digest,$saved.manifest_digest,$saved.config_digest)) and
+    ([.digest,.revision,.version,.schema] == [$saved.digest,$saved.revision,$saved.version,$saved.schema])
+  ' <<<"$metadata" >/dev/null
+}
+
+same_release() {
+  local a="$1" b="$2"
+  [[ "$(jq -cS 'del(.accepted)' <<<"$a")" == "$(jq -cS 'del(.accepted)' <<<"$b")" ]]
+}
+
+state_hash() { jq -cS . <<<"$1" | sha256sum | awk '{print $1}'; }
+journal_path() { printf '%s/transaction.json
+' "$FUSION_STATE_DIR"; }
+write_journal() { atomic_write "$(journal_path)" 600 <<<"$1"; }
+clear_journal() {
+  rm -f "$(journal_path)" || return
+  sync -f "$FUSION_STATE_DIR"
+}
+
+load_journal() {
+  JOURNAL="$(jq -ce "$RELEASE_FILTER"'
+    select(.format == 1 and (.id | test("^[a-zA-Z0-9]{12}$")) and
+      (.state_hash | test("^[0-9a-f]{64}$")) and (.old | release) and
+      (.target | digest) and .target != .old.digest and
+      (.intent | IN("update","rollback")) and
+      (.phase | IN("pulling","prepared")) and (.candidate_preexisting | type == "boolean") and ((.blocked // false) | type == "boolean") and
+      (.before | .integrity == "ok" and (.schema | test("^[0-9]+$"))) and
+      .old.schema == .before.schema and
+      (if .phase == "prepared" then (.candidate | release) and .candidate.digest == .target and .candidate.schema == .before.schema
+       else .candidate == null end))
+  ' "$(journal_path)")" || die "invalid_transaction_journal"
+}
+
+remember_release() {
+  local state="$1" release="$2" accepted="$3"
+  jq -c --argjson r "$release" --argjson accepted "$accepted" '
+    .history = (.history // {}) |
+    if .history[$r.digest] != null and (.history[$r.digest] | del(.accepted)) != ($r | del(.accepted)) then error("immutable_history_conflict")
+    else .history[$r.digest] = ($r + {accepted:($accepted or (.history[$r.digest].accepted // false))}) end
+  ' <<<"$state"
+}
+
+queue_release() {
+  local state="$1" digest="$2"
+  jq -c --arg digest "$digest" '
+    .pending_cleanup = ((.pending_cleanup // []) + [$digest] | unique)
+  ' <<<"$state" | jq -c '.healthy_digest as $active | .pending_cleanup |= map(select(. != $active))'
+}
+
+# Verify live identity, health, runtime and SQLite before trusting a commit,
+# rollback, journal recovery or cleanup. No registry lookup needed for local rollback.
+validate_live() {
+  local release="$1" baseline="$2" digest after
+  digest="$(jq -er .digest <<<"$release")" || return
+  local_release_matches "$release" || return
+  [[ "$(current_digest)" == "$digest" ]] || return 1
+  wait_healthy "$digest" && verify_contract && verify_target_contract "$digest" || return
+  after="$(sqlite_baseline)" || return
+  sqlite_compatible "$baseline" "$after" || return
+  printf '%s
+' "$after"
+}
+
+# Return success only when a queued immutable reference is absent or removed.
+# Preserve aliases, tagged images, foreign ownership, failed inventory, all
+# running/stopped container references and any ambiguity. No force or prune.
+remove_verified_release() {
+  local saved="$1" digest ref inventory actual inspected ids id container identity
+  digest="$(jq -er .digest <<<"$saved")" || return
+  ref="$IMAGE_REPOSITORY@$digest"
+  if ! inspected="$(docker image inspect "$ref" 2>/dev/null)"; then
+    inventory="$(docker image ls "$IMAGE_REPOSITORY" --digests --no-trunc --format '{{.Digest}}')" || return
+    if grep -Fxq "$digest" <<<"$inventory" || grep -Fxq "<none>" <<<"$inventory"; then return 1; fi
+    return 0
+  fi
+  actual="$(verified_release "$digest")" || return
+  same_release "$actual" "$saved" || return
+  jq -e --arg ref "$ref" '
+    length == 1 and (.[0].RepoTags // [] | length == 0) and
+    (.[0].RepoDigests == [$ref])
+  ' <<<"$inspected" >/dev/null || return
+  identity="$(jq -er '.[0].Id' <<<"$inspected")" || return
+  ids="$(docker ps -aq --no-trunc)" || return
+  while IFS= read -r id; do
+    [[ -n "$id" ]] || continue
+    container="$(docker inspect "$id")" || return
+    # Both classic and containerd-backed identity forms, including manifests.
+    if jq -e --argjson r "$saved" --arg id "$identity" '
+      .[0] | (.Image | IN($id,$r.digest,$r.manifest_digest,$r.config_digest)) or
+      (.ImageManifestDescriptor.digest | IN($r.digest,$r.manifest_digest)) or
+      .Config.Image == ("ghcr.io/mkaand/changd-fusion@" + $r.digest)
+    ' <<<"$container" >/dev/null; then return 1; fi
+    jq -e 'length == 1 and (.[0].Image | type == "string" and test("^sha256:[0-9a-f]{64}$"))' <<<"$container" >/dev/null || return
+  done <<<"$ids"
+  # Recheck identity and aliases after inventory to narrow the race window;
+  # Docker non-forced deletion is the final in-use guard.
+  actual="$(docker image inspect "$ref")" || return
+  jq -e --arg ref "$ref" --arg id "$identity" 'length == 1 and .[0].Id == $id and (.[0].RepoTags // [] | length == 0) and .[0].RepoDigests == [$ref]' <<<"$actual" >/dev/null || return
+  docker image rm "$ref" >/dev/null
+}
+
+retry_cleanup() {
+  [[ "${FUSION_SINGLE_IMAGE_RETENTION:-0}" == 1 ]] || return 0
+  [[ ! -e "$(journal_path)" ]] || return 1
+  assert_state_deployable || return
+  local active digest saved next pending
+  pending="$(jq -r '(.pending_cleanup // [])[]' <<<"$STATE")" || return
+  [[ -n "$pending" ]] || return 0
+  active="$(jq -ce '.history[.healthy_digest] | select(.accepted)' <<<"$STATE")" || return
+  validate_live "$active" "$(jq -c .baseline <<<"$STATE")" >/dev/null || return
+  while IFS= read -r digest; do
+    [[ -n "$digest" ]] || continue
+    [[ "$digest" != "$(jq -r .healthy_digest <<<"$STATE")" ]] || return 1
+    saved="$(jq -ce --arg digest "$digest" '.history[$digest]' <<<"$STATE")" || return
+    # An alternate index/manifest for the same active config is not a
+    # separate disposable image, even if Docker reports a different ID.
+    if jq -e --argjson active "$active" '.config_digest == $active.config_digest or .manifest_digest == $active.manifest_digest' <<<"$saved" >/dev/null; then
+      log "RETENTION_PENDING: $digest (shares active image identity)"
+      continue
+    fi
+    if remove_verified_release "$saved"; then
+      next="$(jq -c --arg digest "$digest" '.pending_cleanup |= map(select(. != $digest))' <<<"$STATE")" || return
+      write_state "$next" || return
+      STATE="$next"
+      log "RETENTION_CLEANED: $digest"
+    else
+      log "RETENTION_PENDING: $digest (in use, tagged/shared, registry unavailable or inspection failed)"
+    fi
+  done <<<"$pending"
+}
+
+finish_transaction() {
+  local outcome="$1" live="$2" baseline="$3" candidate="${4:-null}" old next target id intent
+  old="$(jq -c .old <<<"$JOURNAL")" || return
+  target="$(jq -r .target <<<"$JOURNAL")" || return
+  id="$(jq -r .id <<<"$JOURNAL")" || return
+  intent="$(jq -r .intent <<<"$JOURNAL")" || return
+  next="$(remember_release "$STATE" "$old" true)" || return
+  if [[ "$candidate" != null ]]; then
+    next="$(remember_release "$next" "$candidate" "$([[ "$outcome" == committed ]] && echo true || echo false)")" || return
+  fi
+  next="$(jq -c --argjson live "$live" --argjson baseline "$baseline" --arg outcome "$outcome" --arg id "$id" '
+    .previous_digest = (if $outcome == "committed" then .healthy_digest else .previous_digest end) |
+    .healthy_digest=$live.digest | .version=$live.version | .baseline=$baseline |
+    .last_transaction={id:$id,outcome:$outcome} | del(.recovery_required) |
+    .updated_at=(now|todateiso8601)
+  ' <<<"$next")" || return
+  if [[ "$outcome" == committed ]]; then
+    next="$(queue_release "$next" "$(jq -r .digest <<<"$old")")" || return
+  elif [[ "$candidate" != null ]]; then
+    # Failed pulls of preexisting legacy/foreign-owned references are not
+    # authorization to delete them. An already queued reference stays queued.
+    if jq -e '.candidate_preexisting == false' <<<"$JOURNAL" >/dev/null; then
+      next="$(queue_release "$next" "$target")" || return
+    else
+      log "Preexisting candidate reference preserved: $target"
+    fi
+  fi
+  if [[ "$outcome" == rolled_back && "$intent" == update ]]; then
+    next="$(jq -c --arg target "$target" '.failed_digests |= (. + [$target] | unique) | .last_failure={digest:$target,at:(now|todateiso8601)}' <<<"$next")" || return
+  fi
+  # Remove any queued entry for a release that became active again.
+  next="$(jq -c '.healthy_digest as $active | .pending_cleanup = ((.pending_cleanup // []) | map(select(. != $active)))' <<<"$next")" || return
+  write_state "$next" || return
+  STATE="$next"
+  clear_journal || return
+}
+
+# Reconcile before any discovery, disk check or running-container preflight.
+# Uncommitted prepared transactions are conservatively rolled back locally.
+recover_transaction() {
+  load_journal || return
+  if jq -e '.blocked == true' <<<"$JOURNAL" >/dev/null && [[ "${1:-automatic}" != manual ]]; then
+    die "recovery_required_manual_validation_required"; return
+  fi
+  compose_preflight || return
+  local old digest target before candidate after hash committed phase
+  old="$(jq -c .old <<<"$JOURNAL")" || return
+  digest="$(jq -r .digest <<<"$old")" || return
+  target="$(jq -r .target <<<"$JOURNAL")" || return
+  before="$(jq -c .before <<<"$JOURNAL")" || return
+  phase="$(jq -r .phase <<<"$JOURNAL")" || return
+  candidate="$(jq -c .candidate <<<"$JOURNAL")" || return
+  committed="$(jq -r '.last_transaction.id // ""' <<<"$STATE")" || return
+  if [[ "$committed" == "$(jq -r .id <<<"$JOURNAL")" ]]; then
+    # State commit won the race with the crash: never roll it back.
+    local live outcome
+    outcome="$(jq -r .last_transaction.outcome <<<"$STATE")" || return
+    if [[ "$outcome" == committed && "$phase" == prepared ]]; then live="$candidate"
+    elif [[ "$outcome" == rolled_back && "$phase" == prepared || "$outcome" == aborted && "$phase" == pulling ]]; then live="$old"
+    else die "transaction_outcome_mismatch"; return; fi
+    [[ "$(jq -r .healthy_digest <<<"$STATE")" == "$(jq -r .digest <<<"$live")" ]] || return 1
+    validate_live "$live" "$(jq -c .baseline <<<"$STATE")" >/dev/null || return
+    clear_journal || return
+    return 0
+  fi
+  hash="$(state_hash "$STATE")" || return
+  [[ "$hash" == "$(jq -r .state_hash <<<"$JOURNAL")" ]] || die "transaction_state_mismatch" || return
+  [[ "$(jq -r .healthy_digest <<<"$STATE")" == "$digest" ]] || return 1
+  if [[ "$phase" == pulling ]]; then
+    # No Compose mutation was possible. If the pull completed, journal its
+    # verified identity for cleanup; otherwise preserve unprovable data.
+    after="$(validate_live "$old" "$before")" || return
+    candidate="$(verified_release "$target" 2>/dev/null)" || candidate=null
+    finish_transaction aborted "$old" "$after" "$candidate" || return
+    [[ "$candidate" != null ]] || log "Interrupted/unverified pull: $target; any unverified image is preserved"
+    return 0
+  fi
+  local_release_matches "$old" && verify_target_contract "$digest" || die "rollback_image_or_contract_unavailable" || return
+  if ! after="$(validate_live "$old" "$before")"; then
+    # Do not overwrite a container that is neither side of this transaction.
+    rollback_runtime_guard "$digest" "$target" || return
+    apply_digest "$digest" && after="$(validate_live "$old" "$before")" || {
+      # Leave the journal intact; subsequent runs fail closed until explicit recovery.
+      JOURNAL="$(jq -c '.blocked=true' <<<"$JOURNAL")" || return
+      write_journal "$JOURNAL" || return
+      log "RECOVERY_REQUIRED: deployment and local rollback could not be validated; journal preserved"
+      notify CRITICAL "transaction recovery required; both releases preserved"
+      return 1
+    }
+  fi
+  finish_transaction rolled_back "$old" "$after" "$candidate" || return
+  notify FAILURE "candidate ${target:0:19} rejected; previous image restored"
+}
+
+rollback_runtime_guard() {
+  local old="$1" target="$2" ids actual
+  ids="$(FUSION_IMAGE_REF="$IMAGE_REPOSITORY@$old" compose ps -aq fusion)" || return
+  [[ -n "$ids" ]] || return 0 # Compose may have been interrupted after removal.
+  [[ "$(wc -l <<<"$ids")" == 1 ]] || die "ambiguous_rollback_container" || return
+  actual="$(current_digest)" || return
+  [[ "$actual" == "$old" || "$actual" == "$target" ]] || die "unexpected_rollback_container" || return
+  docker inspect "$ids" | jq -e --arg project "$EXPECTED_PROJECT_NAME" --arg volume "$EXPECTED_DATA_VOLUME" --arg container "$EXPECTED_CONTAINER_NAME" '
+    length == 1 and .[0].Config.Labels["com.docker.compose.project"] == $project and
+    .[0].Config.Labels["com.docker.compose.service"] == "fusion" and .[0].Name == ("/"+$container) and
+    (.[0].Mounts | length == 1 and .[0].Type == "volume" and .[0].Name == $volume and .[0].Destination == "/data")
+  ' >/dev/null
 }
 
 version_is_older() {
   local candidate="$1" current="$2"
-  [[ "$candidate" != "$current" && "$(printf '%s\n%s\n' "$candidate" "$current" | sort -V | head -1)" == "$candidate" ]]
+  [[ "$candidate" != "$current" && "$(printf '%s
+%s
+' "$candidate" "$current" | sort -V | head -1)" == "$candidate" ]]
+}
+
+candidate_presence() {
+  local target="$1" inventory
+  if docker image inspect "$IMAGE_REPOSITORY@$target" >/dev/null 2>&1; then
+    printf 'true\n'; return
+  fi
+  inventory="$(docker image ls "$IMAGE_REPOSITORY" --digests --no-trunc --format '{{.Digest}}')" || return
+  # A mutable/unresolved or listed reference is ambiguous: err on the side
+  # of preservation rather than claiming ownership of a newly pulled image.
+  if grep -Fxq "$target" <<<"$inventory" || grep -Fxq "<none>" <<<"$inventory"; then
+    printf 'true\n'
+  else
+    printf 'false\n'
+  fi
+}
+
+start_transaction() {
+  local target="$1" intent="$2" old="$3" before="$4" id marker hash present
+  present="$(candidate_presence "$target")" || return
+  [[ "$present" == true || "$present" == false ]] || return 1
+  marker="$(mktemp "$FUSION_STATE_DIR/.transaction-id.XXXXXXXXXXXX")" || return
+  id="${marker##*.}"
+  rm -f "$marker" || return
+  hash="$(state_hash "$STATE")" || return
+  JOURNAL="$(jq -cn --arg id "$id" --arg hash "$hash" --arg target "$target" --arg intent "$intent" --argjson old "$old" --argjson before "$before" --argjson present "$present" '
+    {format:1,id:$id,state_hash:$hash,old:$old,target:$target,intent:$intent,before:$before,phase:"pulling",candidate:null,candidate_preexisting:$present}
+  ')" || return
+  write_journal "$JOURNAL"
+}
+
+abort_preparation() {
+  log "Candidate preparation rejected; no container mutation."
+  # Recovery of the pulling phase verifies current deployment and queues only
+  # a provable immutable candidate. Never delete unverified or legacy aliases.
+  recover_transaction || return
+  retry_cleanup || log "Retention cleanup deferred"
+  return 1
+}
+
+deploy_transaction() {
+  local target="$1" intent="$2" old="$3" before="$4" metadata master after expected
+  before="$(validate_live "$old" "$(jq -c .baseline <<<"$STATE")")" || return
+  check_disk || return
+  start_transaction "$target" "$intent" "$old" "$before" || return
+  docker pull "$IMAGE_REPOSITORY@$target" >/dev/null || { abort_preparation; return 1; }
+  metadata="$(verified_release "$target")" || { abort_preparation; return 1; }
+  if [[ "$intent" == update ]]; then
+    master="$(trusted_master_sha)" || { abort_preparation; return 1; }
+    if [[ "$(jq -r .revision <<<"$metadata")" != "$master" ]] ||
+       version_is_older "$(jq -r .version <<<"$metadata")" "$(jq -r .version <<<"$old")"; then
+      abort_preparation; return 1
+    fi
+  else
+    expected="$(jq -ce --arg target "$target" '.history[$target] | select(.accepted)' <<<"$STATE")" || { abort_preparation; return 1; }
+    same_release "$metadata" "$expected" || { abort_preparation; return 1; }
+  fi
+  expected="$(jq -c --arg target "$target" '.history[$target] // null' <<<"$STATE")" || return
+  if [[ "$expected" != null ]] && ! same_release "$metadata" "$expected"; then
+    die "immutable_history_conflict"; return
+  fi
+  if [[ "$(jq -r .schema <<<"$metadata")" != "$(jq -r .schema <<<"$before")" ]] ||
+     ! verify_target_contract "$target" || ! local_release_matches "$old"; then
+    abort_preparation; return 1
+  fi
+  JOURNAL="$(jq -c --argjson candidate "$metadata" '.phase="prepared" | .candidate=$candidate' <<<"$JOURNAL")" || return
+  write_journal "$JOURNAL" || return
+  if apply_digest "$target" && after="$(validate_live "$metadata" "$before")"; then
+    finish_transaction committed "$metadata" "$after" "$metadata" || return
+    notify SUCCESS "version $(jq -r .version <<<"$metadata") deployed at $(jq -r .revision <<<"$metadata" | cut -c1-12)"
+    retry_cleanup || log "Retention cleanup deferred"
+    return 0
+  fi
+  log "Candidate deployment failed; attempting controlled local rollback."
+  recover_transaction || return
+  retry_cleanup || log "Retention cleanup deferred"
+  return 1
+}
+
+load_live_state() {
+  load_state || return
+  assert_state_deployable || return
+  if [[ -e "$(journal_path)" ]]; then
+    recover_transaction || return
+    load_state || return
+  fi
+  compose_preflight && verify_contract || return
+  local digest recorded previous legacy
+  digest="$(jq -r .healthy_digest <<<"$STATE")" || return
+  [[ "$(current_digest)" == "$digest" ]] || die "recorded_and_running_digest_mismatch" || return
+  # After bootstrap, registry verification of the active image is necessary
+  # once. Subsequently its saved immutable identity supports offline recovery.
+  recorded="$(jq -c '.history[.healthy_digest] // null' <<<"$STATE")" || return
+  if [[ "$recorded" == null ]]; then
+    LIVE="$(verified_release "$digest")" || return
+    [[ "$(jq -r .version <<<"$LIVE")" == "$(jq -r .version <<<"$STATE")" ]] || return 1
+    BEFORE="$(validate_live "$LIVE" "$(jq -c .baseline <<<"$STATE")")" || return
+    STATE="$(remember_release "$STATE" "$LIVE" true)" || return
+    # Import the legacy recorded rollback target without scheduling deletion.
+    # If its identity cannot be proven, preserve the reference for review.
+    previous="$(jq -r '.previous_digest // ""' <<<"$STATE")" || return
+    if [[ -n "$previous" && "$previous" != "$digest" ]]; then
+      if legacy="$(verified_release "$previous" 2>/dev/null)"; then
+        STATE="$(remember_release "$STATE" "$legacy" true)" || return
+      else
+        STATE="$(jq -c --arg previous "$previous" '.legacy_digests = ((.legacy_digests // []) + [$previous] | unique)' <<<"$STATE")" || return
+        log "LEGACY_PREVIOUS_UNVERIFIED: $previous (preserved)"
+      fi
+    fi
+    write_state "$STATE" || return
+  else
+    LIVE="$(jq -ce 'select(.accepted) | del(.accepted)' <<<"$recorded")" || return
+    [[ "$(jq -r .version <<<"$LIVE")" == "$(jq -r .version <<<"$STATE")" &&
+       "$(jq -r .schema <<<"$LIVE")" == "$(jq -r .baseline.schema <<<"$STATE")" ]] || return 1
+    BEFORE="$(jq -c .baseline <<<"$STATE")" || return
+  fi
 }
 
 run_update() {
-  compose_preflight || return
-  verify_contract || return
-  check_disk || return
-  load_state || return
-  assert_state_deployable || return
-  local candidate current previous rollback_target before metadata master candidate_version candidate_schema current_schema after new_state rollback_ok=0
+  load_live_state || return
+  local candidate current
   candidate="$(discover_digest)" || return
-  current="$(jq -r .healthy_digest <<<"$STATE")"
-  [[ "$(current_digest)" == "$current" ]] || die "recorded_and_running_digest_mismatch" || return
-  if [[ "$candidate" == "$current" ]]; then return 0; fi
+  current="$(jq -r .healthy_digest <<<"$STATE")" || return
+  if [[ "$candidate" == "$current" ]]; then
+    retry_cleanup || log "Retention cleanup deferred"
+    return 0
+  fi
   jq -e --arg digest "$candidate" '.failed_digests | index($digest) == null' <<<"$STATE" >/dev/null \
-    || die "candidate_previously_failed" || return
-  check_disk || return
-  docker pull "$IMAGE_REPOSITORY@$candidate" >/dev/null || die "immutable_image_pull_failed" || return
-  rollback_target="$(jq -r '.previous_digest // ""' <<<"$STATE")"
-  metadata="$(image_metadata "$candidate")" \
-    || { remove_unused_digest "$candidate" "$current" "$rollback_target"; return 1; }
-  master="$(trusted_master_sha)" \
-    || { remove_unused_digest "$candidate" "$current" "$rollback_target"; return 1; }
-  if [[ "$(jq -r .revision <<<"$metadata")" != "$master" ]]; then
-    remove_unused_digest "$candidate" "$current" "$rollback_target"
-    die "image_revision_is_not_current_master"
-    return 1
+    || { retry_cleanup || log "Retention cleanup deferred"; die "candidate_previously_failed"; return 1; }
+  deploy_transaction "$candidate" update "$LIVE" "$BEFORE"
+}
+
+run_historical_rollback() {
+  local target="$1"
+  [[ "$target" =~ $DIGEST_PATTERN ]] || die "invalid_rollback_digest" || return
+  load_live_state || return
+  [[ "$target" != "$(jq -r .healthy_digest <<<"$STATE")" ]] || return 0
+  jq -e --arg target "$target" '.history[$target].accepted == true' <<<"$STATE" >/dev/null || die "unknown_historical_release" || return
+  deploy_transaction "$target" rollback "$LIVE" "$BEFORE"
+}
+
+# Legacy images are never swept automatically. Explicitly authorize one
+# immutable, registry-backed digest at a time after read-only inventory.
+queue_legacy() {
+  local target="$1" release next accepted=false
+  [[ "$target" =~ $DIGEST_PATTERN ]] || die "invalid_legacy_digest" || return
+  load_live_state || return
+  [[ "$target" != "$(jq -r .healthy_digest <<<"$STATE")" ]] || die "active_digest_protected" || return
+  release="$(verified_release "$target")" || return
+  if jq -e --arg target "$target" '.previous_digest == $target or ((.legacy_digests // []) | index($target) != null)' <<<"$STATE" >/dev/null; then
+    accepted=true
   fi
-  candidate_version="$(jq -r .version <<<"$metadata")"
-  if version_is_older "$candidate_version" "$(jq -r .version <<<"$STATE")"; then
-    remove_unused_digest "$candidate" "$current" "$rollback_target"
-    die "version_downgrade_rejected"
-    return 1
-  fi
-  before="$(sqlite_baseline)" \
-    || { remove_unused_digest "$candidate" "$current" "$rollback_target"; return 1; }
-  current_schema="$(jq -r .schema <<<"$before")"
-  candidate_schema="$(jq -r .schema <<<"$metadata")"
-  if [[ "$candidate_schema" != "$current_schema" ]]; then
-    remove_unused_digest "$candidate" "$current" "$rollback_target"
-    die "sqlite_schema_change_requires_manual_upgrade"
-    return 1
-  fi
-  if ! verify_target_contract "$candidate"; then
-    remove_unused_digest "$candidate" "$current" "$rollback_target"
-    return 1
-  fi
-  previous="$current"
-  if apply_digest "$candidate" && wait_healthy "$candidate" && verify_contract; then
-    after="$(sqlite_baseline)" || true
-    if [[ -n "$after" ]] && sqlite_compatible "$before" "$after"; then
-      new_state="$(jq --arg digest "$candidate" --arg previous "$previous" --arg version "$candidate_version" --argjson baseline "$after" \
-        '.previous_digest=$previous | .healthy_digest=$digest | .version=$version | .baseline=$baseline | .updated_at=(now|todateiso8601)' <<<"$STATE")"
-      write_state "$new_state"
-      # Retain all earlier image references until a separately approved cleanup.
-      notify SUCCESS "version $candidate_version deployed at ${master:0:12}"
-      return 0
-    fi
-  fi
-  log "Candidate deployment failed; attempting one controlled rollback."
-  new_state="$(jq --arg digest "$candidate" '.failed_digests |= (. + [$digest] | unique) | .last_failure={digest:$digest,at:(now|todateiso8601)}' <<<"$STATE")"
-  write_state "$new_state"
-  if apply_digest "$previous" && wait_healthy "$previous" && verify_contract; then
-    after="$(sqlite_baseline)" || true
-    [[ -n "$after" ]] && sqlite_compatible "$before" "$after" && rollback_ok=1
-  fi
-  remove_unused_digest "$candidate" "$previous" "$rollback_target"
-  if (( rollback_ok == 1 )); then
-    notify FAILURE "candidate ${candidate:0:19} rejected; previous image restored"
-    die "deployment_failed_rollback_succeeded"
-    return 1
-  fi
-  new_state="$(jq '.recovery_required=true | .updated_at=(now|todateiso8601)' <<<"$new_state")"
-  write_state "$new_state"
-  notify CRITICAL "deployment and rollback failed; manual recovery required"
-  die "deployment_failed_recovery_required"
+  next="$(remember_release "$STATE" "$release" "$accepted")" || return
+  next="$(jq -c --arg target "$target" '.legacy_digests = ((.legacy_digests // []) | map(select(. != $target)))' <<<"$next")" || return
+  next="$(queue_release "$next" "$target")" || return
+  write_state "$next" || return
+  STATE="$next"
+  log "Legacy release explicitly queued: $target"
 }
 
 main() {
-  require_commands
-  validate_config
-  mkdir -p -m 700 "$FUSION_STATE_DIR"
-  exec 9>"$FUSION_STATE_DIR/updater.lock"
+  require_commands || return
+  validate_config || return
+  mkdir -p -m 700 "$FUSION_STATE_DIR" || return
+  exec 9>"$FUSION_STATE_DIR/updater.lock" || return
   flock -n 9 || { log "Another updater process is active"; exit 0; }
   case "${1:-update}" in
-    snapshot-contract) snapshot_contract ;;
-    bootstrap-state) bootstrap_state ;;
-    recover-state) recover_state ;;
-    verify) compose_preflight && verify_contract && load_state && sqlite_baseline >/dev/null ;;
+    snapshot-contract|bootstrap-state|recover-state)
+      [[ ! -e "$(journal_path)" ]] || die "open_transaction_requires_recovery" || return
+      case "$1" in
+        snapshot-contract) snapshot_contract ;;
+        bootstrap-state) bootstrap_state ;;
+        recover-state) recover_state ;;
+      esac ;;
+    verify)
+      [[ ! -e "$(journal_path)" ]] || die "open_transaction_requires_recovery" || return
+      compose_preflight && verify_contract && load_state && assert_state_deployable || return
+      local digest probe
+      digest="$(jq -r .healthy_digest <<<"$STATE")" || return
+      [[ "$(current_digest)" == "$digest" ]] || die "recorded_and_running_digest_mismatch" || return
+      wait_healthy "$digest" && verify_target_contract "$digest" || return
+      probe="$(sqlite_baseline)" || return
+      sqlite_compatible "$(jq -c .baseline <<<"$STATE")" "$probe" ;;
     update) run_update ;;
+    recover-transaction) load_state && assert_state_deployable && recover_transaction manual ;;
+    rollback) [[ $# == 2 ]] && run_historical_rollback "$2" ;;
+    queue-legacy) [[ $# == 2 ]] && queue_legacy "$2" ;;
+    retention-status)
+      load_state || return
+      local transaction=null
+      if [[ -e "$(journal_path)" ]]; then load_journal || return; transaction="$JOURNAL"; fi
+      jq --argjson transaction "$transaction" '{healthy_digest,previous_digest,version,history:(.history // {}),pending_cleanup:(.pending_cleanup // []),legacy_digests:(.legacy_digests // []),recovery_required:((.recovery_required // false) or ($transaction.blocked // false)),last_transaction,transaction:$transaction}' <<<"$STATE" ;;
     *) die "unknown_command" ;;
   esac
 }
